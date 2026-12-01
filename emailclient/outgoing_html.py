@@ -19,6 +19,25 @@ _EMPTY_BLOCK = re.compile(
     r"(<(?:p|li)\b[^>]*-qt-paragraph-type:empty[^>]*>)\s*<br\s*/?>\s*(</(?:p|li)>)",
     re.IGNORECASE)
 
+# A paragraph holding nothing but spaces. Pasting a blank line from Word
+# or Outlook ("<p>&nbsp;</p>") gives one: Qt's importer turns the &nbsp;
+# into a plain space, so the block is not "empty" and comes out as
+# "<p><span ...> </span></p>". So does a space typed on an otherwise blank
+# line. Every mail client collapses whitespace-only paragraphs to nothing;
+# the editor shows the blank line, the recipient doesn't get it.
+_BLANK_BLOCK = re.compile(
+    r"(<(?:p|li)\b[^>]*>)((?:\s|<span\b[^>]*>|</span>)*)(</(?:p|li)>)",
+    re.IGNORECASE)
+
+
+def _keep_blank_block(m: re.Match) -> str:
+    inner = "".join(re.findall(r"<[^>]+>", m.group(2)))  # tags, no spaces
+    if inner:
+        # Keep the span (its font-size sets the line's height), fill it.
+        return m.group(1) + inner.replace("</span>", "&nbsp;</span>", 1) + m.group(3)
+    return m.group(1) + "&nbsp;" + m.group(3)
+
+
 # An empty table cell renders at zero height in Outlook unless it holds
 # something; the ones the user left blank in a table are exactly those.
 _EMPTY_CELL = re.compile(r"(<t[dh]\b[^>]*>)\s*(</t[dh]>)", re.IGNORECASE)
@@ -117,6 +136,7 @@ def email_ready_html(html: str) -> str:
         return html
     out = _EMPTY_BLOCK.sub(r"\1&nbsp;\2", html)
     out = _TRAILING_BR.sub(r"\1&nbsp;\2", out)
+    out = _BLANK_BLOCK.sub(_keep_blank_block, out)
     out = _EMPTY_CELL.sub(r"\1&nbsp;\2", out)
     out = _UNITLESS_PAD.sub(r"\1\2px", out)
     out = _CELL_TAG.sub(lambda m: _fix_cell_tag(m.group(0)), out)

@@ -38,6 +38,27 @@ class TestBlankLines:
     def test_empty_input(self):
         assert email_ready_html("") == ""
 
+    def test_space_only_paragraph_is_kept(self):
+        # A space typed on a blank line, or a blank line pasted from Word
+        # (its &nbsp; comes through Qt as a plain space).
+        html = f"{_QT_P}a</p>{_QT_P} </p>{_QT_P}b</p>"
+        assert f"{_QT_P}&nbsp;</p>" in email_ready_html(html)
+
+    def test_space_only_paragraph_inside_span_is_kept(self):
+        span = '<span style=" font-size:14px; color:#1f2125;">'
+        html = f"{_QT_P}a</p>{_QT_P}{span} </span></p>{_QT_P}b</p>"
+        out = email_ready_html(html)
+        assert f"{_QT_P}{span}&nbsp;</span></p>" in out
+        assert f"{_QT_P}a</p>" in out and f"{_QT_P}b</p>" in out
+
+    def test_space_only_list_item_is_kept(self):
+        html = '<li style=" margin-top:0px;"><span style=" font-weight:700;"> </span></li>'
+        assert "&nbsp;</span></li>" in email_ready_html(html)
+
+    def test_paragraph_with_text_and_spaces_untouched(self):
+        html = f"{_QT_P}<span> a </span></p>"
+        assert email_ready_html(html) == html
+
 
 class TestTables:
     def test_empty_cells_get_nbsp(self):
