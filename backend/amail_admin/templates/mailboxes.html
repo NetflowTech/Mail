@@ -39,6 +39,19 @@
 <p class="empty">No mailbox matches.</p>
 {% endif %}
 
+{% if all_count %}
+<section>
+  <h2>Update passwords</h2>
+  <p class="dim">For mailboxes already in the list whose passwords were changed at the mail host. One per line, <code>email:password</code>. Each is checked against the mail host first, then every PC with that mailbox signs in with the new one within a minute.</p>
+  <form method="post" action="{{ url_for('mailbox_passwords') }}" class="form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label class="wide">New passwords <textarea name="lines" rows="6" required autocomplete="off" placeholder="sales@example.com:NewPassw0rd&#10;accounts@example.com:AnotherNewOne"></textarea></label>
+    <label class="wide check"><input type="checkbox" name="test" value="1" checked> Check each password against the mail host before saving it (a wrong one is left unchanged)</label>
+    <div class="wide"><button class="primary">Update passwords</button></div>
+  </form>
+</section>
+{% endif %}
+
 <section>
   <h2>Add many mailboxes</h2>
   <p class="dim">One per line, <code>email:password</code> (or <code>email,password,display name</code>). The same mail servers are used for all of them, so paste mailboxes from one host at a time. Nothing is shown again once saved.</p>

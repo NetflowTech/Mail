@@ -67,6 +67,12 @@ over: add them under **Mailboxes** with the Google / Microsoft sign-in, then
 sign the PC in. AMail replaces the person's own sign-in with the managed one
 (after asking them).
 
+A hand-over carries the password saved on the PC. If the passwords were
+changed at the mail host since, the taken-over mailboxes show **Wrong
+password**: paste the new ones under **Mailboxes → Update passwords**
+(`email:password`, one per line). Each is checked against the mail host,
+then every PC with that mailbox signs in with it within a minute.
+
 ## What users do with company mailboxes
 
 The **Users** page lists, per PC and mailbox, what people did: emails
@@ -109,7 +115,19 @@ it's online) and queue on the PC meanwhile. They are kept for 90 days
   Certification Authorities". From then on, a certificate warning means
   something is wrong. Don't click past it.
 - The **Activity** page logs every action. A warning banner appears after
-  repeated failed sign-ins or wrong enrollment codes.
+  repeated failed sign-ins or wrong enrollment codes. Sign-in attempts are
+  limited per computer only, so a few machines can't lock every admin out;
+  retyping your password to confirm a change is limited too.
+- **Stored secrets:** admins' authenticator secrets are encrypted with the
+  master key; the session key is protected like the master key. The TLS key
+  (`server.key`) must stay a plain file for the web server to read it: the
+  installer limits the data folder to Administrators, SYSTEM and the
+  backend's own account.
+- **Google / Microsoft app registrations** (Settings): their ID and secret
+  are sent to every PC, because AMail signs in to the mailbox itself. Only
+  use a *desktop / public client* registration there, never a confidential
+  web-app one. Until you add your own, Gmail sign-in uses a widely used
+  desktop client that Google could withdraw; register AMail's own to be safe.
 
 ## Locking AMail to your server
 
@@ -143,8 +161,9 @@ PCs outside the office must reach port 8443. Choose one of these:
 - **A tunnel or reverse proxy that has its own certificate** (for example
   Cloudflare Tunnel): set its address in Settings and untick "PCs trust only
   this server's own certificate". PCs then check the proxy's certificate the
-  normal way. Also set `AMAIL_TRUSTED_PROXIES` (in `run_server.cmd`) to the
-  proxy's address, e.g. `127.0.0.1`. The backend then logs, and rate-limits,
+  normal way. A proxy on this same machine (cloudflared, a local nginx) is
+  trusted by default; for one elsewhere, set `AMAIL_TRUSTED_PROXIES` (in
+  `run_server.cmd`) to its address. The backend then logs, and rate-limits,
   each PC's real address instead of the proxy's. It reads that address from
   one header only: `X-Forwarded-For` by default (nginx, Caddy, most
   tunnels); for Cloudflare set `AMAIL_PROXY_HEADER=CF-Connecting-IP`. Only

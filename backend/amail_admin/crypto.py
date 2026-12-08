@@ -141,10 +141,17 @@ def sign_lease(key: Ed25519PrivateKey, device_id: str, t: float) -> dict:
 
 
 def load_or_create_random(path: Path, n: int = 32) -> bytes:
+    """A random key (the panel's session key), protected like the master key:
+    on Windows, file permissions alone don't keep it from another local
+    account. A key file from before this protection is upgraded in place."""
     if path.exists():
-        return path.read_bytes()
+        raw = path.read_bytes()
+        if raw.startswith((b"DPAPI:", b"RAW:")):
+            return _read_protected(path)
+        _write_protected(path, raw)          # old unprotected file
+        return raw
     v = secrets.token_bytes(n)
-    _write_private(path, v)
+    _write_protected(path, v)
     return v
 
 

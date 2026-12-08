@@ -45,6 +45,13 @@ BLOCKED_EXTENSIONS = frozenset({
     # Excel web queries, SYLK, web archives, scriptable SVG, OneNote
     ".rdp", ".wsb", ".jnlp", ".iqy", ".slk", ".mht", ".mhtml", ".svg",
     ".one", ".onepkg",
+    # Web pages open in the browser as local files, outside the mail
+    # reader's lock-down: a favourite of fake sign-in pages
+    ".html", ".htm", ".xhtml", ".xht", ".shtml", ".svgz",
+    # Office add-ins run code as soon as they load
+    ".xla", ".xlam", ".ppa", ".ppam",
+    # Linux programs and installers
+    ".appimage", ".desktop", ".deb", ".rpm", ".run",
     # Disk images and archives whose contents escape the internet tag
     ".iso", ".img", ".vhd", ".vhdx", ".udf", ".cab",
     # macOS programs, installers and scripts

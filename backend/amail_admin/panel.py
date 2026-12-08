@@ -30,6 +30,7 @@ import secrets
 import smtplib
 import socket
 import ssl
+import threading
 import time
 from datetime import datetime, timedelta
 
@@ -53,6 +54,7 @@ PUBLIC_ENDPOINTS = {"login", "login_code", "static", "certificate"}
 PAGE = 100                     # mailboxes per page
 GRID_MAX = 12                  # more mailboxes than this: the overview lists PCs
 PICK_MAX = 200                 # mailboxes offered at once on a PC's page
+PASSWORD_BATCH = 200           # new passwords per "Update passwords" paste
 MAILHOST_KEYS = ("imap_host", "imap_port", "smtp_host", "smtp_port")
 
 
@@ -147,6 +149,23 @@ def personal_state(r: dict, online: bool) -> str:
     return label if online else f"{label} (PC offline)"
 
 
+def seal_totp(master: bytes, username: str, secret: str) -> str:
+    """An admin's authenticator secret as stored: encrypted with the master
+    key (bound to the admin's name), so a copy of the database alone doesn't
+    give away anyone's second factor."""
+    return "enc1:" + crypto.b64e(crypto.encrypt_stored(
+        master, secret, f"totp:{username.lower()}"))
+
+
+def open_totp(master: bytes, username: str, stored: str) -> str:
+    """The secret back from seal_totp(); a plain one (stored before
+    encryption) is returned as it is."""
+    if not stored.startswith("enc1:"):
+        return stored
+    return crypto.decrypt_stored(master, crypto.b64d(stored[5:]),
+                                 f"totp:{username.lower()}")
+
+
 def _cell(v) -> str:
     """A CSV cell a spreadsheet won't run as a formula: PC names and notes
     come from PCs and people, not from the admin."""
@@ -156,6 +175,9 @@ def _cell(v) -> str:
 # What the activity page says for each recorded action.
 ACTION_LABELS = {
     "exported_list": "Exported the list of PCs and mailboxes",
+    "confirm_failed": "Typed a wrong password to confirm a change",
+    "confirm_limited": "Too many wrong passwords to confirm a change; refused for 15 minutes",
+    "mailbox_passwords_updated": "Updated mailbox passwords in bulk",
     "login": "Signed in",
     "login_failed": "Wrong username or password",
     "code_failed": "Wrong authenticator code",
@@ -314,6 +336,10 @@ def _checked_address(host: str) -> tuple[str | None, str]:
     chosen = ""
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
+        # "::ffff:127.0.0.1" is 127.0.0.1, but before Python 3.13 it doesn't
+        # count as loopback: check the IPv4 address inside.
+        if ip.version == 6 and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
         if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
             return f"{host} points at an address the test won't connect to.", ""
         chosen = chosen or str(ip)
@@ -436,6 +462,34 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
     app.jinja_env.filters["when"] = when
     limiter = limiter or RateLimiter()
     online_window = cfg.checkin_interval * ONLINE_FACTOR
+
+    # Half-finished steps (a new authenticator secret being set up, a Google /
+    # Microsoft sign-in in progress) are kept here, not in the session cookie:
+    # Flask's cookie is signed, not encrypted, so anyone who saw it could read
+    # them. The cookie holds only a random handle.
+    stash_lock = threading.Lock()
+    stash_data: dict[str, tuple[float, dict]] = {}
+    STASH_MAX = 15 * 60
+
+    def stash(kind: str, value: dict) -> None:
+        handle = session.get("stash") or secrets.token_urlsafe(24)
+        session["stash"] = handle
+        now = time.time()
+        with stash_lock:
+            for k in [k for k, (t, _) in stash_data.items() if now - t > STASH_MAX]:
+                del stash_data[k]
+            stash_data[f"{handle}:{kind}"] = (now, value)
+
+    def unstash(kind: str, pop: bool = False) -> dict | None:
+        handle = session.get("stash")
+        if not handle:
+            return None
+        with stash_lock:
+            key = f"{handle}:{kind}"
+            item = stash_data.pop(key, None) if pop else stash_data.get(key)
+        if item is None or time.time() - item[0] > STASH_MAX:
+            return None
+        return item[1]
 
     def sid_hash(token: str) -> str:
         return hashlib.sha256(token.encode()).hexdigest()
@@ -602,11 +656,11 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
         if request.method == "POST":
             ip = request.remote_addr or ""
             # Limited per address (an IPv6 /64, so a LAN machine can't dodge
-            # it by changing its address) plus a ceiling for everyone
-            # together. Not per username: that would let anyone on the
-            # network lock the admin out by typing wrong passwords.
-            if not (limiter.allow(f"login:{limit_key()}", 10, 900)
-                    and limiter.allow("login:all", 60, 900)):
+            # it by changing its address). Not per username, and no ceiling
+            # for everyone together: either would let a few machines on the
+            # network lock every admin out. Many failures raise a banner
+            # (see _ctx) instead.
+            if not limiter.allow(f"login:{limit_key()}", 10, 900):
                 flash("Too many attempts from this computer. Wait 15 minutes.",
                       "bad")
                 return render_template("login.html"), 429
@@ -620,7 +674,7 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
                 session["pre"] = {"user": row["username"], "t": time.time()}
                 session["csrf"] = secrets.token_urlsafe(32)
                 if not row["totp_secret"]:
-                    session["totp_new"] = crypto.new_totp_secret()
+                    stash("totp", {"secret": crypto.new_totp_secret()})
                 return redirect(url_for("login_code"))
             store.audit("panel", "login_failed", f"user={user[:60]} ip={ip}")
             flash("Wrong username or password.", "bad")
@@ -637,14 +691,16 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
             session.clear()
             return redirect(url_for("login"))
         enrolling = not row["totp_secret"]
-        secret = session.get("totp_new") if enrolling else row["totp_secret"]
+        if enrolling:
+            secret = (unstash("totp") or {}).get("secret")
+        else:
+            secret = open_totp(master_key, row["username"], row["totp_secret"])
         if not secret:
             session.clear()
             return redirect(url_for("login"))
         if request.method == "POST":
             ip = request.remote_addr or ""
-            if not (limiter.allow(f"code:{limit_key()}", 10, 900)
-                    and limiter.allow("code:all", 60, 900)):
+            if not limiter.allow(f"code:{limit_key()}", 10, 900):
                 flash("Too many attempts. Wait 15 minutes.", "bad")
                 session.clear()
                 return redirect(url_for("login"))
@@ -653,12 +709,22 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
             accepted = False
             if step is not None:
                 if enrolling:
-                    store.set_totp(row["username"], secret, step)
+                    store.set_totp(row["username"],
+                                   seal_totp(master_key, row["username"], secret), step)
                     store.audit(f"admin:{row['username']}", "two_step_enabled")
                     accepted = True
                 else:
                     accepted = store.use_totp_step(row["username"], step)
+                    if accepted and not row["totp_secret"].startswith("enc1:"):
+                        # Stored before secrets were encrypted: encrypt it now.
+                        # At a sign-in, not at start-up, so an update that is
+                        # rolled back right after starting leaves secrets the
+                        # older version can still read.
+                        store.set_totp(row["username"],
+                                       seal_totp(master_key, row["username"], secret),
+                                       step)
             if accepted:
+                unstash("totp", pop=True)
                 start_session(row["username"])
                 store.audit(f"admin:{row['username']}", "login", f"ip={ip}")
                 return redirect(url_for("dashboard"))
@@ -1155,14 +1221,14 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
             return redirect(url_for("mailboxes"))
         pending = oauth_api.start(provider, email, oauth_clients(store)[provider])
         pending.update(name=name, mailbox_id=renew, t=time.time())
-        session["oauth"] = pending
+        stash("oauth", pending)
         return redirect(url_for("mailbox_oauth"))
 
     @app.get("/mailboxes/oauth")
     def mailbox_oauth():
-        pending = session.get("oauth")
+        pending = unstash("oauth")
         if not pending or time.time() - pending["t"] > 900:
-            session.pop("oauth", None)
+            unstash("oauth", pop=True)
             flash("That sign-in expired. Start again.", "bad")
             return redirect(url_for("mailboxes"))
         return render_template("mailbox_oauth.html", p=pending,
@@ -1170,9 +1236,9 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
 
     @app.post("/mailboxes/oauth/finish")
     def mailbox_oauth_finish():
-        pending = session.get("oauth")
+        pending = unstash("oauth")
         if not pending or time.time() - pending["t"] > 900:
-            session.pop("oauth", None)
+            unstash("oauth", pop=True)
             flash("That sign-in expired. Start again.", "bad")
             return redirect(url_for("mailboxes"))
         provider, email = pending["provider"], pending["email"]
@@ -1184,7 +1250,7 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
         except oauth.OAuthError as e:
             flash(str(e), "bad")
             return redirect(url_for("mailbox_oauth"))
-        session.pop("oauth", None)
+        unstash("oauth", pop=True)
         imap_h, imap_p, smtp_h, smtp_p = oauth.PROVIDERS[provider]["servers"]
         mid = pending.get("mailbox_id") or 0
         old = store.mailbox(mid) if mid else None
@@ -1271,6 +1337,54 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
               "as soon as they're online.", "ok")
         return redirect(url_for("mailbox_page", mailbox_id=mailbox_id))
 
+    @app.post("/mailboxes/passwords")
+    def mailbox_passwords():
+        """New passwords for mailboxes already in the list, many at once
+        (after they were changed at the mail host). Each PC with a mailbox
+        gets its new password at its next check-in."""
+        entries, bad = parse_import(request.form.get("lines") or "")
+        test = bool(request.form.get("test"))
+        updated, unknown, refused = [], [], []
+        for e in entries[:PASSWORD_BATCH]:
+            m = store.mailbox_by_email(e["email"])
+            if m is None or m["auth"] != "password":
+                unknown.append(e["email"])
+                continue
+            if test:
+                err = mailbox_tester(e["email"], e["password"], m["imap_host"],
+                                     m["imap_port"], m["smtp_host"], m["smtp_port"])
+                if err:
+                    refused.append(f"{e['email']} ({err})")
+                    continue
+            store.update_mailbox(
+                m["id"], display_name=m["display_name"], imap_host=m["imap_host"],
+                imap_port=m["imap_port"], smtp_host=m["smtp_host"],
+                smtp_port=m["smtp_port"],
+                password_enc=crypto.encrypt_stored(master_key, e["password"],
+                                                   f"mailbox:{m['id']}"))
+            updated.append(e["email"])
+        skipped = len(entries) - min(len(entries), PASSWORD_BATCH)
+        if updated:
+            store.audit(actor(), "mailbox_passwords_updated", ", ".join(updated)[:900])
+            flash(f"{len(updated)} password{'s' if len(updated) != 1 else ''} "
+                  "updated. PCs with those mailboxes sign in with the new one "
+                  "within a minute of being online.", "ok")
+        if refused:
+            flash("Not changed, the mail host refused the password: "
+                  + "; ".join(refused), "bad")
+        if unknown:
+            flash("Not in the list (add them first), or a Google / Microsoft "
+                  "mailbox: " + ", ".join(unknown), "bad")
+        if bad:
+            flash(f"{len(bad)} line(s) not understood. Use email:password, one "
+                  "per line.", "bad")
+        if skipped:
+            flash(f"Only {PASSWORD_BATCH} at a time: paste the other {skipped} "
+                  "again.", "bad")
+        if not (updated or refused or unknown or bad):
+            flash("Nothing to update. Use email:password, one per line.", "bad")
+        return redirect(url_for("mailboxes"))
+
     @app.post("/mailboxes/<int:mailbox_id>/delete")
     def mailbox_delete(mailbox_id):
         m = store.mailbox(mailbox_id) or abort(404)
@@ -1343,9 +1457,9 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
     @app.post("/settings/password")
     def settings_password():
         row = store.get_admin(request.admin)
-        if not row or not crypto.check_password(
-                request.form.get("current") or "", row["pw_hash"]):
-            flash("Current password is wrong.", "bad")
+        if not row or not own_password_ok("current"):
+            flash("Current password is wrong (or too many tries: wait 15 "
+                  "minutes).", "bad")
             return redirect(url_for("settings_page"))
         new = request.form.get("new") or ""
         if len(new) < 12:
@@ -1360,10 +1474,19 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
 
     # ----- admins -----
 
-    def own_password_ok() -> bool:
+    def own_password_ok(field: str = "confirm") -> bool:
+        """The signed-in admin's own password, typed again to confirm a
+        sensitive change. Limited like the sign-in page, so a session left
+        open (or stolen) can't be used to guess it."""
+        if not limiter.allow(f"confirm:{request.admin}", 10, 900):
+            store.audit(actor(), "confirm_limited")
+            return False
         row = store.get_admin(request.admin)
-        return bool(row) and crypto.check_password(
-            request.form.get("confirm") or "", row["pw_hash"])
+        ok = bool(row) and crypto.check_password(
+            request.form.get(field) or "", row["pw_hash"])
+        if not ok:
+            store.audit(actor(), "confirm_failed")
+        return ok
 
     @app.get("/admins")
     def admins_page():

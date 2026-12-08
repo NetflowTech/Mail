@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from amail_admin import crypto                       # noqa: E402
 from amail_admin.config import Config                # noqa: E402
 from amail_admin.device_api import create_device_app  # noqa: E402
-from amail_admin.panel import create_panel_app       # noqa: E402
+from amail_admin.panel import create_panel_app, open_totp  # noqa: E402
 from amail_admin.ratelimit import RateLimiter        # noqa: E402
 from amail_admin.store import Store                  # noqa: E402
 
@@ -71,7 +71,8 @@ def login(c, env, code_offset=0):
     assert r.status_code == 302 and "/login/code" in r.headers["Location"]
     page = c.get("/login/code").get_data(as_text=True)
     row = env["store"].get_admin("admin")
-    secret = row["totp_secret"] or re.search(
+    secret = (open_totp(env["master"], "admin", row["totp_secret"])
+              if row["totp_secret"] else None) or re.search(
         r'<code class="key">([A-Z2-7]+)</code>', page).group(1)
     r = c.post("/login/code", data={"csrf": csrf_in(page),
                                     "code": totp_now(secret, code_offset)})
@@ -329,7 +330,9 @@ def test_password_alone_is_not_enough(env):
 def test_two_step_setup_then_codes_work_once(env):
     c = lan(env["panel_app"])
     _, secret = login(c, env)
-    assert env["store"].get_admin("admin")["totp_secret"] == secret
+    stored = env["store"].get_admin("admin")["totp_secret"]
+    assert secret not in stored                     # encrypted at rest
+    assert open_totp(env["master"], "admin", stored) == secret
     c.post("/logout", data={"csrf": csrf_in(c.get("/settings").get_data(as_text=True))})
     # The code just used can't be used again (even within its 30 seconds).
     c2 = lan(env["panel_app"])
@@ -1154,3 +1157,130 @@ def test_panel_shows_its_version_to_admins_only(env):
     b = build_info()
     if b["commit"]:
         assert f"Build {b['commit']}" in page
+
+
+# ----- audit fixes -----
+
+def test_setup_secret_and_oauth_state_stay_out_of_the_cookie(env):
+    from flask.sessions import SecureCookieSessionInterface
+    c = lan(env["panel_app"])
+    tok = csrf_in(c.get("/login").get_data(as_text=True))
+    c.post("/login", data={"csrf": tok, "username": "admin", "password": PW})
+    page = c.get("/login/code").get_data(as_text=True)
+    secret = re.search(r'<code class="key">([A-Z2-7]+)</code>', page).group(1)
+    raw = c.get_cookie("amail_admin").value
+    ser = SecureCookieSessionInterface().get_signing_serializer(env["panel_app"])
+    assert secret not in json.dumps(ser.loads(raw))
+    # ...and the code still works.
+    r = c.post("/login/code", data={"csrf": csrf_in(page), "code": totp_now(secret)})
+    assert r.status_code == 302 and r.headers["Location"].endswith("/")
+
+
+def test_plain_totp_secrets_from_before_are_encrypted_at_next_sign_in(env):
+    store = env["store"]
+    plain = crypto.new_totp_secret()
+    store.set_totp("admin", plain, 0)
+    create_panel_app(env["cfg"], store, env["master"], b"k" * 32,
+                     crypto.signing_public(env["sign"]), RateLimiter())
+    assert store.get_admin("admin")["totp_secret"] == plain   # untouched at start
+    c = lan(env["panel_app"])
+    _, secret = login(c, env)                       # the old secret still works
+    assert secret == plain
+    stored = store.get_admin("admin")["totp_secret"]
+    assert stored.startswith("enc1:") and plain not in stored
+    assert open_totp(env["master"], "admin", stored) == plain
+
+
+def test_one_computer_cant_lock_every_admin_out(env):
+    """Each address has its own limit; there is no shared ceiling."""
+    for n in range(8):
+        c = lan(env["panel_app"], f"192.168.1.{100 + n}")
+        tok = csrf_in(c.get("/login").get_data(as_text=True))
+        for _ in range(10):
+            c.post("/login", data={"csrf": tok, "username": "admin", "password": "no"})
+    c = lan(env["panel_app"], "192.168.1.20")
+    login(c, env)                                   # still gets in
+
+
+def test_password_reconfirmation_is_rate_limited(env):
+    c = lan(env["panel_app"])
+    tok, _ = login(c, env)
+    for i in range(10):
+        c.post("/admins/add", data={"csrf": tok, "username": f"x{i}",
+                                    "password": "a-long-password-1", "confirm": "wrong"})
+    r = c.post("/admins/add", data={"csrf": tok, "username": "sara",
+                                    "password": "a-long-password-1", "confirm": PW})
+    assert env["store"].get_admin("sara") is None   # even the right one, for now
+    assert any(a["action"] == "confirm_limited" for a in env["store"].audit_log())
+
+
+def test_connection_test_refuses_ipv4_mapped_loopback(monkeypatch):
+    from amail_admin import panel
+    monkeypatch.setattr(panel.socket, "getaddrinfo", lambda *a, **k: [
+        (None, None, None, "", ("::ffff:127.0.0.1", 0, 0, 0))])
+    err, addr = panel._checked_address("sneaky.example")
+    assert err and not addr
+
+
+def test_tunnel_on_this_machine_is_trusted_by_default(monkeypatch, tmp_path):
+    import ipaddress
+    from amail_admin.config import from_env
+    monkeypatch.delenv("AMAIL_TRUSTED_PROXIES", raising=False)
+    monkeypatch.setenv("AMAIL_ADMIN_DATA", str(tmp_path))
+    nets = from_env().trusted_proxies
+    assert any(ipaddress.ip_address("127.0.0.1") in n for n in nets)
+    assert not any(ipaddress.ip_address("192.168.1.5") in n for n in nets)
+
+
+def test_session_key_file_is_protected_and_old_ones_upgraded(tmp_path):
+    p = tmp_path / "session.key"
+    p.write_bytes(b"k" * 32)                        # an old, unprotected key
+    assert crypto.load_or_create_random(p) == b"k" * 32
+    assert p.read_bytes().startswith((b"DPAPI:", b"RAW:"))
+    assert crypto.load_or_create_random(p) == b"k" * 32
+    q = tmp_path / "new.key"
+    k = crypto.load_or_create_random(q)
+    assert len(k) == 32 and q.read_bytes().startswith((b"DPAPI:", b"RAW:"))
+
+
+def test_bulk_password_update_reaches_every_pc(env):
+    c = lan(env["panel_app"])
+    tok, _ = login(c, env)
+    store = env["store"]
+    mid = add_mailbox(env, "sales@example.com", "oldpw")
+    add_mailbox(env, "hr@example.com", "oldpw")
+    _, device_id, ptoken, pub = enroll(env["dev"])
+    c.post(f"/devices/{device_id}/approve",
+           data={"csrf": tok, "check_code": crypto.check_code(pub)})
+    c.post(f"/devices/{device_id}/grant", data={"csrf": tok, "mailbox_id": mid})
+    v = checkin(env["dev"], ptoken).get_json()["managed"][0]["version"]
+    env["tested"].clear()
+    r = c.post("/mailboxes/passwords", data={
+        "csrf": tok, "test": "1",
+        "lines": "sales@example.com:NewPw1\nhr@example.com:NewPw2\nnobody@example.com:x\ngarbage"})
+    assert r.status_code == 302
+    assert [t[:2] for t in env["tested"]] == [("sales@example.com", "NewPw1"),
+                                              ("hr@example.com", "NewPw2")]
+    m = store.mailbox(mid)
+    assert crypto.decrypt_stored(env["master"], m["password_enc"], f"mailbox:{mid}") == "NewPw1"
+    # The PC holds the old version, so its next answer carries the new password.
+    got = checkin(env["dev"], ptoken, [{"email": "sales@example.com", "managed": True,
+                                        "status": "error", "error": "Sign-in failed",
+                                        "version": v}]).get_json()["managed"][0]
+    assert got["version"] > v and "secret" in got
+    page = c.get("/mailboxes").get_data(as_text=True)
+    assert "2 passwords updated" in page and "nobody@example.com" in page
+    assert "NewPw1" not in page
+
+
+def test_bulk_password_update_leaves_a_refused_password_alone(env):
+    mid = add_mailbox(env, "sales@example.com", "oldpw")
+    app = create_panel_app(env["cfg"], env["store"], env["master"], b"k" * 32,
+                           crypto.signing_public(env["sign"]), RateLimiter(),
+                           mailbox_tester=lambda *a: "Login refused")
+    c = lan(app)
+    tok, _ = login(c, env)
+    c.post("/mailboxes/passwords", data={"csrf": tok, "test": "1",
+                                         "lines": "sales@example.com:WrongPw"})
+    m = env["store"].mailbox(mid)
+    assert crypto.decrypt_stored(env["master"], m["password_enc"], f"mailbox:{mid}") == "oldpw"

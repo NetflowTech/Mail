@@ -64,6 +64,12 @@ _CSS_ESCAPE = re.compile(r"\\([0-9a-fA-F]{1,6})\s?|\\(.)")
 
 def _url_ok(value: str, attr: str) -> bool:
     v = _IGNORED_IN_URL.sub("", html.unescape(value)).lower()
+    # "\\host\share" and "//host/x" look relative, but they name another
+    # machine: in a page shown from a file (or in Outlook, which resolves
+    # them as network paths) they open a file share, and Windows sends the
+    # user's login hash to it. A browser treats "\\" like "//".
+    if v.replace("\\", "/").startswith("//"):
+        return False
     if ":" not in v.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]:
         return True                                  # relative URL, #anchor
     scheme = v.split(":", 1)[0]

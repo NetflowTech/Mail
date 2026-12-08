@@ -12,7 +12,9 @@ from pathlib import Path
 from PySide6.QtCore import (QBuffer, QByteArray, QIODevice, QSize, Qt, QUrl,
                             Signal)
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
+from PySide6.QtWebEngineCore import (QWebEnginePage, QWebEngineSettings,
+                                     QWebEngineUrlRequestInfo,
+                                     QWebEngineUrlRequestInterceptor)
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
@@ -311,6 +313,31 @@ def _attachment_chips_html(attachments_json: str) -> str:
     return "<div>" + "".join(chips) + "</div>" if chips else ""
 
 
+def request_blocked(url: QUrl, main_frame: bool) -> bool:
+    """Should the reader refuse to fetch *url*? The page itself is a local
+    file, so a relative "//attacker/x" in an email resolves to
+    file://attacker/x: a network share, and merely connecting to it makes
+    Windows send the user's login (NTLM) hash. No email needs a file://
+    sub-resource either (inline images are data: URIs), so only the page the
+    Reader rendered may load from disk."""
+    scheme = url.scheme().lower()
+    if scheme == "file":
+        return bool(url.host()) or not main_frame
+    # Windows hands these to the file-sharing client too.
+    return scheme in ("smb", "cifs", "nfs", "afp", "webdav", "davs", "dav")
+
+
+class _NetworkPathBlocker(QWebEngineUrlRequestInterceptor):
+    """Enforces request_blocked() on every fetch the reader makes, whatever
+    the web settings would otherwise allow."""
+
+    def interceptRequest(self, info) -> None:   # noqa: N802 (Qt name)
+        main = (info.resourceType()
+                == QWebEngineUrlRequestInfo.ResourceType.ResourceTypeMainFrame)
+        if request_blocked(info.requestUrl(), main):
+            info.block(True)
+
+
 class _NewWindowSink(QWebEnginePage):
     """Stand-in for the window a target="_blank" link asks for.
 
@@ -396,6 +423,9 @@ class Reader(QWebEngineView):
         super().__init__()
         self._images: list[str] = []   # body image srcs, for click-to-zoom
         page = _MailPage(self)
+        # Kept on the page: Qt doesn't own the interceptor.
+        page._blocker = _NetworkPathBlocker(page)
+        page.setUrlRequestInterceptor(page._blocker)
         # QueuedConnection is essential: these signals fire from inside
         # QWebEnginePage.acceptNavigationRequest (a Chromium navigation
         # callback). Opening a modal dialog (image zoom / attachment save)

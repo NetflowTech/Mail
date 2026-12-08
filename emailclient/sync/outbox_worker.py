@@ -203,16 +203,15 @@ class OutboxWorker(QThread):
         All errors are silently swallowed — the send has already succeeded.
         """
         try:
-            import ssl as _ssl
             from imapclient import IMAPClient
-            from .. import credentials, oauth
+            from .. import credentials, nethttp, oauth
             from ..sync.imap_worker import FALLBACKS, DEFAULT_FALLBACK
 
             fallbacks = FALLBACKS.get(account.provider, DEFAULT_FALLBACK)
             sent_folder = fallbacks.get("SENT", "Sent")
 
             client = IMAPClient(account.imap_host, port=account.imap_port,
-                                ssl=True, ssl_context=_ssl.create_default_context())
+                                ssl=True, ssl_context=nethttp.ssl_context())
             try:
                 if account.provider == "outlook":
                     # Should never reach here (outlook skipped above), but guard anyway

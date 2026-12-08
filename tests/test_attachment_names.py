@@ -79,3 +79,15 @@ class TestParseWritesInsideFolder:
         assert not (tmp_path / "escaped.bin").exists()
         assert not list(tmp_path.rglob("escaped.bin"))
         assert msg.attachments in ("", "[]")
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("CON", "_CON"), ("nul.txt", "_nul.txt"), ("aux.pdf", "_aux.pdf"),
+    ("COM1.log", "_COM1.log"), ("lpt9", "_lpt9"),
+    ("report.pdf.", "report.pdf"), ("report.pdf  ", "report.pdf"),
+    ("what?.pdf", "what_.pdf"), ('a<b>"c|d*.txt', "a_b__c_d_.txt"),
+    ("console.txt", "console.txt"),            # only the exact device names
+    ("...", "attachment.bin"),
+])
+def test_windows_reserved_names_are_made_safe(name, expected):
+    assert _sanitize_filename(name, "attachment.bin") == expected

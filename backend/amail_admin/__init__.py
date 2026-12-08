@@ -8,7 +8,7 @@ Two HTTPS servers in one process:
 Mailbox passwords are stored encrypted under a master key, and each one is sent
 to a PC encrypted so that only that PC's private key can open it.
 """
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 
 def build_info() -> dict:

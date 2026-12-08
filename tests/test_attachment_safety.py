@@ -24,6 +24,9 @@ class TestIsBlocked:
         # Current phishing favourites: connect out or run content on open
         "x.rdp", "x.one", "x.onepkg", "x.wsb", "x.jnlp", "x.iqy", "x.slk",
         "x.cab", "x.msh", "x.msh1xml", "x.mht", "x.mhtml", "x.svg",
+        # Web pages (fake sign-in pages), Office add-ins, Linux programs
+        "page.html", "page.htm", "x.xhtml", "x.svgz", "x.xlam", "x.ppam",
+        "x.appimage", "x.desktop", "x.deb", "x.rpm",
         "INVOICE.EXE",               # case doesn't matter
         "Invoice.pdf.exe",           # only the last extension counts
         "Invoice.exe.", "Invoice.exe ", "Invoice.exe. . ",  # Windows trims these
@@ -33,7 +36,7 @@ class TestIsBlocked:
 
     @pytest.mark.parametrize("name", [
         "report.docx", "sheet.xlsx", "macro.xlsm", "deck.pptx", "scan.pdf",
-        "photo.jpg", "archive.zip", "page.html", "notes.txt", "data.csv",
+        "photo.jpg", "archive.zip", "notes.txt", "data.csv",
         "Invoice.exe.pdf", "no_extension", "",
     ])
     def test_documents_are_not_blocked(self, name):

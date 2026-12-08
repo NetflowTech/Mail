@@ -3,6 +3,7 @@ from __future__ import annotations
 import email
 import email.policy
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -80,9 +81,23 @@ def _sanitize_filename(name: str, fallback: str) -> str:
     # directory (a USB stick or a mapped share). It is also the alternate-data-
     # stream separator on NTFS. Never let one through.
     name = name.replace(":", "_")
+    # Characters Windows refuses in a file name: the write would fail and the
+    # attachment be lost.
+    name = re.sub(r'[<>"|?*\x01-\x1f]', "_", name)
+    # Windows drops trailing dots and spaces, so "a.pdf." is written as
+    # "a.pdf" and the saved path no longer matches.
+    name = name.rstrip(". ")
     if not name or name in (".", ".."):
         return fallback
+    # Device names (CON, NUL, aux.pdf, COM1.txt…) open the device, not a file.
+    if name.split(".", 1)[0].strip().upper() in _WINDOWS_DEVICES:
+        name = "_" + name
     return name
+
+
+_WINDOWS_DEVICES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {f"{p}{n}" for p in ("COM", "LPT") for n in "123456789\u00b9\u00b2\u00b3"})
 
 
 

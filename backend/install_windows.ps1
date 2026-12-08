@@ -148,6 +148,14 @@ if ($AdminNetwork -eq "LocalSubnet") {
 
 Write-Host "==> Registering the startup task"
 $Runner = Join-Path $Here "run_server.cmd"
+# Behind this machine's Cloudflare Tunnel every PC arrives from 127.0.0.1:
+# without these, rate limits would count all PCs as one (and one attacker
+# could lock every PC out), and every PC's address would read 127.0.0.1.
+if ($TunnelHostname -and -not $TrustedProxies) {
+    $TrustedProxies = "127.0.0.1"
+    if (-not $PSBoundParameters.ContainsKey("ProxyHeader")) { $ProxyHeader = "CF-Connecting-IP" }
+    Write-Host "    Tunnel: taking each PC's address from $ProxyHeader (sent by 127.0.0.1)"
+}
 $ProxyLines = ""
 if ($TrustedProxies) {
     $ProxyLines = "set AMAIL_TRUSTED_PROXIES=$TrustedProxies`r`nset AMAIL_PROXY_HEADER=$ProxyHeader`r`n"

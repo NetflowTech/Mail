@@ -13,6 +13,9 @@ from pathlib import Path
 # Who may open the admin panel when nothing narrower is configured: private
 # and loopback addresses. Narrow it to the admins' own PCs or subnet with
 # AMAIL_ADMIN_NETWORKS (e.g. "192.168.10.0/28,192.168.1.50").
+# Who may name the real client of a device API request: a tunnel or proxy on
+# this machine (see from_env).
+LOOPBACK = ("127.0.0.0/8", "::1/128")
 DEFAULT_ADMIN_NETWORKS = ("127.0.0.0/8", "::1/128", "10.0.0.0/8",
                           "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
 
@@ -30,7 +33,8 @@ class Config:
     # Addresses of a tunnel / reverse proxy in front of the device API. Only
     # requests from these may say who the real client is (X-Forwarded-For /
     # CF-Connecting-IP); everyone else's headers are ignored.
-    trusted_proxies: tuple = ()
+    trusted_proxies: tuple = field(default_factory=lambda: tuple(
+        ipaddress.ip_network(n) for n in LOOPBACK))
     # The one header a trusted proxy puts the real client address in.
     # X-Forwarded-For (nginx, Caddy, most tunnels; the last address is the
     # one our proxy added) or CF-Connecting-IP (Cloudflare). Believing any
@@ -88,8 +92,12 @@ def from_env() -> Config:
         admin_port=int(os.environ.get("AMAIL_ADMIN_PORT", "8444")),
         admin_networks=_networks(os.environ.get("AMAIL_ADMIN_NETWORKS"),
                                  DEFAULT_ADMIN_NETWORKS),
-        trusted_proxies=_networks(os.environ.get("AMAIL_TRUSTED_PROXIES"), ())
-        if os.environ.get("AMAIL_TRUSTED_PROXIES") else (),
+        # Unset: this machine itself (a tunnel or proxy running here, such as
+        # cloudflared). Only local programs connect from loopback, so its
+        # forwarding header is safe to believe; without it, every PC behind
+        # the tunnel shares one address and one set of rate limits.
+        trusted_proxies=_networks(os.environ.get("AMAIL_TRUSTED_PROXIES"),
+                                  LOOPBACK),
         proxy_header=(os.environ.get("AMAIL_PROXY_HEADER") or "X-Forwarded-For").strip(),
         checkin_interval=int(os.environ.get("AMAIL_CHECKIN_INTERVAL", "30")),
         event_days=int(os.environ.get("AMAIL_EVENT_DAYS", "90")),
