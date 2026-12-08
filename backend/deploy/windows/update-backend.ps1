@@ -29,12 +29,18 @@ function Run($exe, [string[]]$argv) {
     return ($LASTEXITCODE -eq 0)
 }
 function Healthy {
+    # Asked with the backend's own Python, not Invoke-RestMethod: Windows PowerShell 5.1's
+    # TLS client can fail the handshake with the backend (seen in server.log as "peer dropped
+    # the TLS connection during handshake"), which made a running backend look down.
     # The PC port uses the server's own certificate: don't verify it for this local check.
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+    $port = if ($env:AMAIL_DEVICE_PORT) { $env:AMAIL_DEVICE_PORT } else { "8443" }
+    $check = "import ssl,sys,urllib.request as u; c=ssl.create_default_context(); " +
+             "c.check_hostname=False; c.verify_mode=ssl.CERT_NONE; " +
+             "sys.exit(0 if u.urlopen('https://127.0.0.1:$port/api/v1/health', context=c, timeout=5).status == 200 else 1)"
     for ($i = 0; $i -lt 12; $i++) {
         Start-Sleep -Seconds 5
-        try { Invoke-RestMethod https://127.0.0.1:8443/api/v1/health -TimeoutSec 5 | Out-Null; return $true } catch { }
+        & $py -I -c $check *> $null
+        if ($LASTEXITCODE -eq 0) { return $true }
     }
     return $false
 }
@@ -72,8 +78,16 @@ if (-not $backendChanged) {
     exit 0
 }
 
-# 3. Safety copy of the database first
-Run $py @("-m", "amail_admin", "backup", "$data\backups\pre-update", "--keep", "20") | Out-Null
+# 3. Safety copy of the database first. From the backend folder: that is where Python
+#    finds amail_admin (from the repo root it fails with "No module named amail_admin").
+#    No copy, no update.
+Set-Location $backend
+$backedUp = Run $py @("-m", "amail_admin", "backup", "$data\backups\pre-update", "--keep", "20")
+Set-Location $repo
+if (-not $backedUp) {
+    Log "not updating: the database backup failed (see above); will try again in 5 minutes"
+    exit 1
+}
 
 # 4. Pull and install
 if (-not (Run "git" @("merge", "--ff-only", "-q", "origin/main"))) {

@@ -22,6 +22,7 @@
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <b>{{ user }}</b><button class="link">Sign out</button>
   </form>
+  <div class="ver" title="The server updates itself from GitHub; the build is the commit it runs">Version {{ build.version }}{% if build.commit %}<br>Build {{ build.commit }}{% if build.date %} · {{ build.date }}{% endif %}{% endif %}</div>
 </aside>
 <main>
 {% for a in alerts %}<div class="notice bad">{{ a }}</div>{% endfor %}

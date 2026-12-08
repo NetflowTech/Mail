@@ -431,6 +431,8 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
         MAX_CONTENT_LENGTH=256 * 1024,
     )
     app.jinja_env.filters["ago"] = ago
+    from . import build_info
+    build = build_info()
     app.jinja_env.filters["when"] = when
     limiter = limiter or RateLimiter()
     online_window = cfg.checkin_interval * ONLINE_FACTOR
@@ -505,7 +507,8 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
                               "for approval. Your setup code may have leaked: "
                               "make a new enrollment code in Settings.")
         return {"csrf": session["csrf"], "user": user, "alerts": alerts,
-                "pending": store.pending_count() if user else 0}
+                "pending": store.pending_count() if user else 0,
+                "build": build if user else None}
 
     def actor() -> str:
         return f"admin:{request.admin or '?'}"

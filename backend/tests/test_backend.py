@@ -1142,3 +1142,15 @@ def test_export_lists_every_pc_mailbox_and_status(env):
     assert by["me@gmail.com"]["Status"] == "Sign-in failed"
     assert by["spare@example.com"]["Status"] == "Not on any PC"
     assert any(a["action"] == "exported_list" for a in env["store"].audit_log())
+
+
+def test_panel_shows_its_version_to_admins_only(env):
+    from amail_admin import __version__, build_info
+    c = lan(env["panel_app"])
+    assert __version__ not in c.get("/login").get_data(as_text=True)
+    login(c, env)
+    page = c.get("/").get_data(as_text=True)
+    assert f"Version {__version__}" in page
+    b = build_info()
+    if b["commit"]:
+        assert f"Build {b['commit']}" in page
