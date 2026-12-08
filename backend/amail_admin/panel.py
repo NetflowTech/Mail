@@ -18,7 +18,9 @@ Protections:
 """
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
 import hmac
 import imaplib
@@ -31,8 +33,8 @@ import ssl
 import time
 from datetime import datetime, timedelta
 
-from flask import (Flask, abort, flash, redirect, render_template, request,
-                   send_file, session, url_for)
+from flask import (Flask, Response, abort, flash, redirect, render_template,
+                   request, send_file, session, url_for)
 from markupsafe import Markup
 
 from . import crypto
@@ -78,9 +80,82 @@ def parse_import(text: str) -> tuple[list[dict], list[str]]:
     return entries, bad
 _USERNAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,39}$")
 STALE_AFTER = 3 * 86400        # an approved PC unseen this long is flagged
+LEASE_LIMIT = 7 * 86400        # the app's limit: managed mailboxes lock after this offline
+
+
+def account_state(mailbox, r: dict | None, online: bool,
+                  last_seen: float | None, now: float | None = None) -> dict:
+    """What a company mailbox signed in on a PC is doing, in the words AMail
+    itself uses: {label, tone, hint}. *r* is the PC's last report of that
+    account (None: the PC hasn't picked it up yet). The report is only as
+    fresh as the PC's last check-in, so an offline PC's state says so."""
+    now = time.time() if now is None else now
+    auth = mailbox["auth"] if mailbox is not None else "password"
+    offline_for = now - (last_seen or 0)
+    if r is None or not r.get("managed"):
+        if online:
+            return {"label": "Signing in…", "tone": "warn",
+                    "hint": "The PC picks it up at its next check-in, within a minute."}
+        return {"label": "Waiting for PC to come online", "tone": "muted",
+                "hint": "Signs in as soon as the PC is next online."}
+    if not online and last_seen and offline_for > LEASE_LIMIT:
+        return {"label": "Locked: PC offline over 7 days", "tone": "bad",
+                "hint": "AMail stops using company mailboxes after 7 days without "
+                        "reaching this server. It unlocks when the PC is back online."}
+    held = r.get("version")
+    if (mailbox is not None and held is not None
+            and int(held or 0) != int(mailbox["version"])):
+        if online:
+            return {"label": "Getting the new password…", "tone": "warn",
+                    "hint": "The PC still has the previous settings; it gets the "
+                            "new ones at its next check-in."}
+        return {"label": "Old password until the PC is online", "tone": "muted",
+                "hint": "The PC was offline when the mailbox was changed."}
+    st = r.get("status") or ""
+    err = r.get("error") or ""
+    if st == "running":
+        state = {"label": "Signed in", "tone": "ok", "hint": ""}
+    elif st == "paused":
+        state = {"label": "Paused on PC", "tone": "warn",
+                 "hint": "The user paused sync for this mailbox in AMail."}
+    elif err == "Sign-in failed" and auth != "password":
+        who = "Google" if auth == "google" else "Microsoft"
+        state = {"label": f"{who} sign-in expired", "tone": "bad",
+                 "hint": f"Renew the {who} sign-in on the mailbox's page."}
+    elif err == "Sign-in failed":
+        state = {"label": "Wrong password", "tone": "bad",
+                 "hint": "The mail host refused the password. Usually it was changed "
+                         "at the mail host: enter the new one on the mailbox's page."}
+    else:
+        state = {"label": "Not syncing", "tone": "bad",
+                 "hint": err or "AMail can't reach the mail server from this PC "
+                                "(no internet, or the mail host is down)."}
+    if not online:
+        # The last thing the PC said; it may have changed since.
+        state = dict(state, label=f"{state['label']} (PC offline)",
+                     tone="muted" if state["tone"] == "ok" else state["tone"],
+                     hint=(f"As of {ago(last_seen)}, when the PC was last online. "
+                           + state["hint"]).strip())
+    return state
+
+
+def personal_state(r: dict, online: bool) -> str:
+    """An account the user added themselves, as the PC last reported it."""
+    st, err = r.get("status") or "", r.get("error") or ""
+    label = ("Signed in" if st == "running" else "Paused on PC" if st == "paused"
+             else "Sign-in failed" if err == "Sign-in failed" else "Not syncing")
+    return label if online else f"{label} (PC offline)"
+
+
+def _cell(v) -> str:
+    """A CSV cell a spreadsheet won't run as a formula: PC names and notes
+    come from PCs and people, not from the admin."""
+    s = "" if v is None else str(v)
+    return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
 
 # What the activity page says for each recorded action.
 ACTION_LABELS = {
+    "exported_list": "Exported the list of PCs and mailboxes",
     "login": "Signed in",
     "login_failed": "Wrong username or password",
     "code_failed": "Wrong authenticator code",
@@ -451,28 +526,24 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
             email = m["email"].lower()
             granted.add(email)
             r = report.get(email)
-            if r and r.get("managed"):
-                st = r.get("status")
-                state = {"running": ("Signed in", "ok"),
-                         "paused": ("Paused on PC", "warn")}.get(
-                    st, (f"Can't sign in: {r.get('error') or st}", "bad"))
-            else:
-                state = (("Signing in…", "warn") if online
-                         else ("Waiting for PC to come online", "muted"))
-            rows.append({"mailbox": m, "email": email, "label": state[0],
-                         "tone": state[1], "granted": True,
-                         "error": (r or {}).get("error") or ""})
+            state = account_state(m, r, online, dev["last_seen"])
+            rows.append({"mailbox": m, "email": email, "granted": True,
+                         "error": (r or {}).get("error") or "", **state})
         for email, r in report.items():
             if r.get("managed") and email not in granted:
                 rows.append({"mailbox": store.mailbox_by_email(email),
                              "email": email, "granted": False,
                              "label": ("Signing out…" if online
                                        else "Signs out when the PC is next online"),
-                             "tone": "warn"})
+                             "tone": "warn",
+                             "hint": "You signed it out; the PC removes it at its "
+                                     "next check-in."})
         personal = sorted(e for e, r in report.items() if not r.get("managed"))
         takeovers = {t["email"]: t for t in store.takeovers_for(dev["id"])}
         personal_rows = [{"email": e, "kind": report[e].get("kind") or "password",
-                          "takeover": takeovers.get(e)} for e in personal]
+                          "takeover": takeovers.get(e),
+                          "label": personal_state(report[e], online)}
+                         for e in personal]
         state, label, tag = {
             "pending": ("pending", "Waiting for approval", "warn"),
             "revoked": ("revoked", "Blocked", "bad"),
@@ -624,13 +695,10 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
             elif d["status"] == "approved":
                 for a in v["accounts"]:
                     if a["tone"] == "bad":
-                        why = f" ({a['error']})" if a.get("error") else ""
                         attention.append({
                             "kind": "error", "v": v,
-                            "text": f"{d['name']} can't sign in to {a['email']}"
-                                    f"{why}. Usually the password was changed at "
-                                    "the mail host: update it on the mailbox's "
-                                    "page."})
+                            "text": f"{a['email']} on {d['name']}: {a['label']}. "
+                                    f"{a['hint']}"})
                 if v["stale"]:
                     attention.append({
                         "kind": "stale", "v": v,
@@ -893,24 +961,91 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
         for k in MAILHOST_KEYS:
             store.set_setting(f"mailhost_{k}", str(f[k]))
 
+    def states_by_mailbox() -> dict[int, list[dict]]:
+        """mailbox id -> [{d, label, tone, hint}] for every PC it is on."""
+        out: dict[int, list[dict]] = {}
+        for dev in store.devices():
+            if dev["status"] != "approved":
+                continue
+            for a in device_view(dev)["accounts"]:
+                if a["granted"]:
+                    out.setdefault(a["mailbox"]["id"], []).append(
+                        {"d": dev, "label": a["label"], "tone": a["tone"],
+                         "hint": a["hint"]})
+        return out
+
     def mailbox_listing(form: dict | None = None, status: int = 200):
         q = (request.args.get("q") or "").strip()[:80]
-        only = request.args.get("only") == "none"
+        only = request.args.get("only")
+        only = only if only in ("none", "problem") else ""
         try:
             page = max(1, form_int("page", request.args, 1))
         except ValueError:
             page = 1
-        total = store.mailbox_count(q, only)
+        states = states_by_mailbox()
+        problems = {mid for mid, ss in states.items()
+                    if any(x["tone"] == "bad" for x in ss)}
+        if only == "problem":
+            matching = [m for m in store.mailboxes(q) if m["id"] in problems]
+            total = len(matching)
+        else:
+            total = store.mailbox_count(q, only == "none")
         pages = max(1, (total + PAGE - 1) // PAGE)
         page = min(page, pages)
-        by_mb = store.grants_by_mailbox()
-        rows = [{"m": m, "devices": by_mb.get(m["id"], [])}
-                for m in store.mailboxes(q, PAGE, (page - 1) * PAGE, only)]
+        if only == "problem":
+            shown = matching[(page - 1) * PAGE: page * PAGE]
+        else:
+            shown = store.mailboxes(q, PAGE, (page - 1) * PAGE, only == "none")
+        rows = [{"m": m, "states": states.get(m["id"], [])} for m in shown]
         return render_template(
             "mailboxes.html", rows=rows, form=form or mailhost_defaults(),
             host=mailhost_defaults(), q=q, only=only, page=page, pages=pages,
             total=total, all_count=store.mailbox_count(),
-            none_count=store.mailbox_count(unassigned=True)), status
+            none_count=store.mailbox_count(unassigned=True),
+            problem_count=len(problems)), status
+
+    @app.get("/export/pcs-and-mailboxes.csv")
+    def export_list():
+        """Every PC, every mailbox on it and its state, for a spreadsheet."""
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["PC", "PC note", "PC status", "PC last seen", "PC address",
+                    "AMail version", "Mailbox", "Mailbox name", "Kind",
+                    "Status", "Details"])
+        on_a_pc = set()
+        for dev in sorted(store.devices(), key=lambda d: d["name"].lower()):
+            v = device_view(dev)
+            pc = [dev["name"], dev["note"],
+                  v["state_label"], when(dev["last_seen"]) or "never",
+                  dev["last_ip"], dev["app_version"]]
+            n = 0
+            for a in v["accounts"]:
+                m = a["mailbox"]
+                if a["granted"]:
+                    on_a_pc.add(m["id"])
+                w.writerow([_cell(x) for x in pc + [
+                    a["email"], m["display_name"] if m is not None else "",
+                    "Company mailbox", a["label"], a["hint"]]])
+                n += 1
+            for p in v["personal_rows"]:
+                t = p["takeover"]
+                note = f"Take-over: {t['status']}" if t is not None else ""
+                w.writerow([_cell(x) for x in pc + [
+                    p["email"], "", "Added by the user", p["label"], note]])
+                n += 1
+            if not n:
+                w.writerow([_cell(x) for x in pc + ["", "", "", "No mailboxes", ""]])
+        for m in store.mailboxes():
+            if m["id"] not in on_a_pc:
+                w.writerow([_cell(x) for x in ["", "", "", "", "", "",
+                            m["email"], m["display_name"], "Company mailbox",
+                            "Not on any PC", ""]])
+        store.audit(actor(), "exported_list")
+        name = f"amail-pcs-and-mailboxes-{datetime.now():%Y-%m-%d-%H%M}.csv"
+        # A BOM so Excel reads the file as UTF-8.
+        return Response("\ufeff" + buf.getvalue(), mimetype="text/csv",
+                        headers={"Content-Disposition":
+                                 f'attachment; filename="{name}"'})
 
     @app.get("/mailboxes")
     def mailboxes():
@@ -1087,8 +1222,9 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
         on_ids = {d["id"] for d in on}
         others = [d for d in store.devices()
                   if d["status"] == "approved" and d["id"] not in on_ids]
+        states = {x["d"]["id"]: x for x in states_by_mailbox().get(mailbox_id, [])}
         return render_template("mailbox.html", m=m, on=on, others=others,
-                               online=is_online)
+                               online=is_online, states=states)
 
     @app.post("/mailboxes/<int:mailbox_id>/edit")
     def mailbox_edit(mailbox_id):

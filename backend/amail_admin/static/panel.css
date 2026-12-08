@@ -111,7 +111,7 @@ section > p.dim { margin-bottom: 10px; max-width: 72ch; }
 .st.ok::before { background: var(--ok); }
 .st.warn::before { background: var(--warn); }
 .st.bad::before { background: var(--bad); }
-.st.ok { color: var(--ok); } .st.warn { color: var(--warn); } .st.bad { color: var(--bad); } .st.off { color: var(--dim); }
+.st.ok { color: var(--ok); } .st.warn { color: var(--warn); } .st.bad { color: var(--bad); } .st.off, .st.muted { color: var(--dim); }
 h1 .st { font-size: 13px; font-weight: 500; }
 
 /* forms */
@@ -157,6 +157,12 @@ button.danger { color: var(--bad); border-color: var(--bad); }
 button.danger:hover { background: var(--bad-soft); }
 button.small { padding: 3px 9px; font-size: 12.5px; }
 button.link { border: 0; background: none; padding: 0; color: var(--dim); font-weight: 500; text-decoration: underline; }
+a.button { display: inline-block; font-weight: 600; font-size: 13.5px; padding: 6px 14px; border-radius: 4px;
+           border: 1px solid var(--faint); background: var(--bg); color: var(--text); text-decoration: none; }
+a.button:hover { border-color: var(--text); }
+.bad-text { color: var(--bad); }
+.pcstate { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.pcstate + .pcstate { margin-top: 3px; }
 
 /* sign-in */
 .login-wrap { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: var(--panel); }

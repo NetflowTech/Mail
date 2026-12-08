@@ -270,12 +270,15 @@ def create_device_app(store: Store, master_key: bytes, checkin_interval: int,
                      "error": _clip(a.get("error"), 200),
                      "managed": bool(a.get("managed")),
                      "kind": _clip(a.get("kind"), 12) or "password"}
-            reported.append(entry)
             if entry["managed"]:
                 try:
                     held_versions[email] = int(a.get("version") or 0)
                 except (TypeError, ValueError):
                     held_versions[email] = 0
+                # Kept so the panel can tell "still on the old password"
+                # from "the new password is wrong too".
+                entry["version"] = held_versions[email]
+            reported.append(entry)
         store.record_checkin(device["id"], ip, _clip(body.get("app_version"), 40),
                              reported)
 

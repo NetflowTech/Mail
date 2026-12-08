@@ -2,32 +2,37 @@
 {% block title %}Mailboxes · AMail Admin{% endblock %}
 {% block body %}
 <h1>Mailboxes</h1>
-<p class="lede">{{ all_count }} company mailbox{{ 'es' if all_count != 1 }}{% if none_count %}, {{ none_count }} on no PC{% endif %}. Passwords are kept encrypted here and never shown again, to you or to anyone using a PC.</p>
+<p class="lede">{{ all_count }} company mailbox{{ 'es' if all_count != 1 }}{% if none_count %}, {{ none_count }} on no PC{% endif %}{% if problem_count %}, <a href="{{ url_for('mailboxes', only='problem') }}" class="bad-text">{{ problem_count }} with a problem</a>{% endif %}. Passwords are kept encrypted here and never shown again, to you or to anyone using a PC.</p>
+<p class="actions"><a class="button" href="{{ url_for('export_list') }}">Export PCs and mailboxes (CSV)</a> <span class="hint">Every PC, the mailboxes on it and their status, for Excel.</span></p>
 
 <form method="get" class="row-form" style="margin: 0 0 12px">
   <label>Search <input name="q" value="{{ q }}" placeholder="address, name or server"></label>
-  <label class="check" style="align-self: end; padding-bottom: 7px"><input type="checkbox" name="only" value="none" {{ 'checked' if only }}> Only mailboxes on no PC</label>
+  <label>Show <select name="only">
+    <option value="" {{ 'selected' if not only }}>All mailboxes</option>
+    <option value="problem" {{ 'selected' if only == 'problem' }}>Only with a problem</option>
+    <option value="none" {{ 'selected' if only == 'none' }}>Only on no PC</option>
+  </select></label>
   <button>Show</button>
   {% if q or only %}<a href="{{ url_for('mailboxes') }}" class="small">Clear</a>{% endif %}
 </form>
 
 {% if rows %}
 <table class="tbl">
-  <thead><tr><th>Mailbox</th><th>Server</th><th>Signed in on</th></tr></thead>
+  <thead><tr><th>Mailbox</th><th>Server</th><th>Signed in on · status</th></tr></thead>
   <tbody>
   {% for r in rows %}
   <tr>
     <td><a class="strong" href="{{ url_for('mailbox_page', mailbox_id=r.m.id) }}">{{ r.m.email }}</a>{% if r.m.display_name %}<span class="sub">{{ r.m.display_name }}</span>{% endif %}</td>
     <td class="dim">{% if r.m.auth == 'google' %}Google{% elif r.m.auth == 'microsoft' %}Microsoft{% else %}{{ r.m.imap_host }}{% endif %}</td>
-    <td>{% for d in r.devices %}<a href="{{ url_for('device_page', device_id=d.id) }}">{{ d.name }}</a>{{ ', ' if not loop.last }}{% else %}<span class="dim">no PC</span>{% endfor %}</td>
+    <td>{% for x in r.states %}<div class="pcstate"><a href="{{ url_for('device_page', device_id=x.d.id) }}">{{ x.d.name }}</a> <span class="st {{ x.tone }}" title="{{ x.hint }}">{{ x.label }}</span></div>{% else %}<span class="dim">no PC</span>{% endfor %}</td>
   </tr>
   {% endfor %}
   </tbody>
 </table>
 {% if pages > 1 %}
 <p class="hint">Page {{ page }} of {{ pages }} ({{ total }} mailboxes).
-  {% if page > 1 %}<a href="{{ url_for('mailboxes', q=q, only='none' if only else None, page=page-1) }}">Previous</a>{% endif %}
-  {% if page < pages %}<a href="{{ url_for('mailboxes', q=q, only='none' if only else None, page=page+1) }}">Next</a>{% endif %}
+  {% if page > 1 %}<a href="{{ url_for('mailboxes', q=q, only=only or None, page=page-1) }}">Previous</a>{% endif %}
+  {% if page < pages %}<a href="{{ url_for('mailboxes', q=q, only=only or None, page=page+1) }}">Next</a>{% endif %}
 </p>
 {% endif %}
 {% elif q or only %}

@@ -979,7 +979,7 @@ def test_bulk_import_and_many_at_once_on_a_pc(env):
     assert 'type="checkbox" name="mailbox_id" value="%d"' % ids[0] not in page   # already on it
     page = c.get("/?q=user7").get_data(as_text=True)
     assert "user7@example.com" in page and "Desk 1" in page
-    assert "Only mailboxes on no PC" in c.get("/mailboxes?only=none").get_data(as_text=True)
+    assert "Only on no PC" in c.get("/mailboxes?only=none").get_data(as_text=True)
     assert "user7@example.com" not in c.get("/mailboxes?only=none").get_data(as_text=True)
 
     # Copy everything to a second PC, then sign it out of all.
@@ -1057,3 +1057,88 @@ def test_backup_copies_the_database_and_keeps_the_newest(env, tmp_path, monkeypa
     db = sqlite3.connect(copies[-1])
     assert db.execute("SELECT value FROM settings WHERE key='marker'").fetchone()[0] == "present"
     db.close()
+
+
+# ----- mailbox status and the export -----
+
+def _approved_pc(env, c, tok, name="Desk 1"):
+    _, device_id, ptoken, pub = enroll(env["dev"], name)
+    c.post(f"/devices/{device_id}/approve",
+           data={"csrf": tok, "check_code": crypto.check_code(pub)})
+    return device_id, ptoken
+
+
+def test_account_state_reads_like_amail():
+    from amail_admin.panel import account_state
+    m = {"auth": "password", "version": 2}
+    now = 1_000_000.0
+    run = {"managed": True, "status": "running", "version": 2}
+    assert account_state(m, None, True, now, now)["label"] == "Signing in…"
+    assert account_state(m, run, True, now, now)["label"] == "Signed in"
+    bad = dict(run, status="error", error="Sign-in failed")
+    assert account_state(m, bad, True, now, now)["label"] == "Wrong password"
+    assert account_state({"auth": "google", "version": 2}, bad, True, now,
+                         now)["label"] == "Google sign-in expired"
+    down = dict(run, status="error", error="")
+    assert account_state(m, down, True, now, now)["label"] == "Not syncing"
+    assert account_state(m, dict(run, status="paused"), True, now,
+                         now)["label"] == "Paused on PC"
+    # Still on the previous password: not "wrong password" yet.
+    old = dict(bad, version=1)
+    assert account_state(m, old, True, now, now)["label"] == "Getting the new password…"
+    # An offline PC's last report is shown as such, and locks after 7 days.
+    s = account_state(m, run, False, now - 3600, now)
+    assert s["label"] == "Signed in (PC offline)" and s["tone"] == "muted"
+    assert account_state(m, run, False, now - 8 * 86400,
+                         now)["label"] == "Locked: PC offline over 7 days"
+
+
+def test_mailboxes_page_shows_each_pcs_status_and_filters_problems(env):
+    c = lan(env["panel_app"])
+    tok, _ = login(c, env)
+    store = env["store"]
+    ok_id, bad_id = add_mailbox(env, "ok@example.com"), add_mailbox(env, "bad@example.com")
+    device_id, ptoken = _approved_pc(env, c, tok)
+    for mid in (ok_id, bad_id):
+        c.post(f"/devices/{device_id}/grant", data={"csrf": tok, "mailbox_id": mid})
+    managed = {m["email"]: m["version"] for m in checkin(env["dev"], ptoken).get_json()["managed"]}
+    checkin(env["dev"], ptoken, [
+        {"email": "ok@example.com", "managed": True, "status": "running",
+         "version": managed["ok@example.com"]},
+        {"email": "bad@example.com", "managed": True, "status": "error",
+         "error": "Sign-in failed", "version": managed["bad@example.com"]}])
+    page = c.get("/mailboxes").get_data(as_text=True)
+    assert "Signed in" in page and "Wrong password" in page and "1 with a problem" in page
+    page = c.get("/mailboxes?only=problem").get_data(as_text=True)
+    assert "bad@example.com" in page and "ok@example.com" not in page
+    assert "Wrong password" in c.get(f"/mailboxes/{bad_id}").get_data(as_text=True)
+    assert "Wrong password" in c.get("/").get_data(as_text=True)   # needs attention
+
+
+def test_export_lists_every_pc_mailbox_and_status(env):
+    import csv as _csv
+    import io as _io
+    c = lan(env["panel_app"])
+    tok, _ = login(c, env)
+    mid = add_mailbox(env, "sales@example.com", "secretpw")
+    add_mailbox(env, "spare@example.com")
+    device_id, ptoken = _approved_pc(env, c, tok, "=HYPERLINK(evil)")
+    c.post(f"/devices/{device_id}/grant", data={"csrf": tok, "mailbox_id": mid})
+    v = checkin(env["dev"], ptoken).get_json()["managed"][0]["version"]
+    checkin(env["dev"], ptoken, [
+        {"email": "sales@example.com", "managed": True, "status": "running", "version": v},
+        {"email": "me@gmail.com", "managed": False, "status": "error",
+         "error": "Sign-in failed", "kind": "google"}])
+    r = c.get("/export/pcs-and-mailboxes.csv")
+    assert r.status_code == 200 and r.mimetype == "text/csv"
+    assert "attachment" in r.headers["Content-Disposition"]
+    text = r.get_data(as_text=True)
+    assert "secretpw" not in text
+    rows = list(_csv.DictReader(_io.StringIO(text.lstrip("\ufeff"))))
+    by = {x["Mailbox"]: x for x in rows}
+    assert by["sales@example.com"]["Status"] == "Signed in"
+    assert by["sales@example.com"]["PC"] == "'=HYPERLINK(evil)"   # never a formula
+    assert by["me@gmail.com"]["Kind"] == "Added by the user"
+    assert by["me@gmail.com"]["Status"] == "Sign-in failed"
+    assert by["spare@example.com"]["Status"] == "Not on any PC"
+    assert any(a["action"] == "exported_list" for a in env["store"].audit_log())
