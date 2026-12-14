@@ -871,6 +871,53 @@ def test_declined_and_existing_mailbox_hand_overs(env):
     assert mb["imap_host"] == "mail.example.com"
 
 
+def test_take_over_with_the_password_in_mailboxes_needs_nothing_from_the_pc(env):
+    # The accounts were added on the PC without a password: the PC has
+    # nothing to hand over, so it is signed in with the panel's.
+    c = lan(env["panel_app"])
+    tok, _ = login(c, env)
+    store = env["store"]
+    _, d1, t1, pub1 = enroll(env["dev"], "PC one")
+    c.post(f"/devices/{d1}/approve", data={"csrf": tok, "check_code": crypto.check_code(pub1)})
+    _, d2, t2, pub2 = enroll(env["dev"], "PC two")
+    c.post(f"/devices/{d2}/approve", data={"csrf": tok, "check_code": crypto.check_code(pub2)})
+    _checkin(env, t1, [{"email": "a@example.com", "managed": False, "kind": "password"},
+                       {"email": "b@example.com", "managed": False, "kind": "password"},
+                       {"email": "keep@example.com", "managed": False, "kind": "password"}])
+    _checkin(env, t2, [{"email": "c@example.com", "managed": False, "kind": "password"},
+                       {"email": "g@gmail.com", "managed": False, "kind": "google"}])
+    c.post(f"/devices/{d1}/takeover/ignore", data={"csrf": tok, "email": "keep@example.com"})
+    for e in ("a@example.com", "b@example.com"):
+        add_mailbox(env, e)
+    page = c.get("/").get_data(as_text=True)
+    assert "Take over all 3 on every PC" in page        # a, b ready; c needs a password
+    assert "c@example.com" in page and "keep@example.com" not in page.split("Take over the accounts")[1].split("</div>")[0]
+
+    c.post("/takeover-all", data={"csrf": tok})
+    r1 = _checkin(env, t1, [{"email": "a@example.com", "managed": False},
+                            {"email": "b@example.com", "managed": False},
+                            {"email": "keep@example.com", "managed": False}]).get_json()
+    assert sorted(m["email"] for m in r1["managed"]) == ["a@example.com", "b@example.com"]
+    assert all("secret" in m for m in r1["managed"])
+    assert r1["collect"] == []                           # nothing asked of the PC
+    st = {t["email"]: t["status"] for t in store.takeovers_for(d1)}
+    assert st == {"a@example.com": "assigned", "b@example.com": "assigned",
+                  "keep@example.com": "ignored"}
+    r2 = _checkin(env, t2, [{"email": "c@example.com", "managed": False},
+                            {"email": "g@gmail.com", "managed": False, "kind": "google"}]).get_json()
+    assert r2["managed"] == [] and r2["collect"] == ["c@example.com"]
+
+    # The PC had no password for c: add it to Mailboxes, take over again.
+    _checkin(env, t2, [{"email": "c@example.com", "managed": False}],
+             declined=[{"email": "c@example.com", "reason": "no saved password on the PC"}])
+    add_mailbox(env, "c@example.com")
+    c.post(f"/devices/{d2}/takeover", data={"csrf": tok, "email": "c@example.com"})
+    r2 = _checkin(env, t2, [{"email": "c@example.com", "managed": False}]).get_json()
+    assert [m["email"] for m in r2["managed"]] == ["c@example.com"]
+    assert "Signing in with the password in Mailboxes" in \
+        c.get(f"/devices/{d2}").get_data(as_text=True)
+
+
 # ----- what users do with company mailboxes -----
 
 def test_user_activity_is_kept_shown_and_filtered(env, monkeypatch):

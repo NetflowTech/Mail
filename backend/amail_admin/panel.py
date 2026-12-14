@@ -599,6 +599,7 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
         takeovers = {t["email"]: t for t in store.takeovers_for(dev["id"])}
         personal_rows = [{"email": e, "kind": report[e].get("kind") or "password",
                           "takeover": takeovers.get(e),
+                          "in_mailboxes": store.mailbox_by_email(e) is not None,
                           "label": personal_state(report[e], online)}
                          for e in personal]
         state, label, tag = {
@@ -793,6 +794,21 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
                                     + (f" ({t['note']})" if t["note"] else "")
                                     + ". Ask them, then try again or leave it "
                                     "personal."})
+        # Accounts users added that "Take over all" would cover, split by
+        # whether Mailboxes already holds their password.
+        ready, need = set(), set()
+        for v in views:
+            if v["d"]["status"] != "approved":
+                continue
+            for p in v["personal_rows"]:
+                t = p["takeover"]
+                if t and t["status"] in ("pending", "ignored", "assigned"):
+                    continue
+                if store.mailbox_by_email(p["email"]):
+                    ready.add(p["email"])
+                elif p["kind"] == "password":
+                    need.add(p["email"])
+        takeover = {"ready": sorted(ready), "need": sorted(need)}
         setup = {"url": bool(store.get_setting("public_url")),
                  "mailbox": bool(store.mailboxes()),
                  "pc": any(v["d"]["status"] == "approved" for v in views)}
@@ -800,6 +816,7 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
         total = store.mailbox_count()
         return render_template("dashboard.html", views=views,
                                attention=attention, setup=setup,
+                               takeover=takeover,
                                mailboxes=store.mailboxes() if total <= GRID_MAX else [],
                                grid=total <= GRID_MAX, total=total, q=q, found=found)
 
@@ -906,33 +923,84 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
         flash(f"{dev['name']} removed.", "ok")
         return redirect(url_for("dashboard"))
 
+    def take_over(dev, emails: set[str]) -> tuple[list[str], list[str]]:
+        """Make the accounts *emails* the PC's user added company mailboxes.
+
+        One already in Mailboxes is signed in on the PC with the password kept
+        here: nothing is needed from the PC, so it works for an account that
+        has no password saved there (and so can't sign in at all). The rest
+        are asked for: the PC hands over the password it saved, if the user
+        allows it. Returns (signed in, asked)."""
+        signed, asked, grant_ids = [], [], []
+        for p in device_view(dev)["personal_rows"]:
+            if p["email"] not in emails:
+                continue
+            m = store.mailbox_by_email(p["email"])
+            if m is not None:
+                grant_ids.append(m["id"])
+                store.mark_takeover(dev["id"], p["email"], "assigned")
+                signed.append(p["email"])
+            elif p["kind"] == "password":
+                store.mark_takeover(dev["id"], p["email"], "pending")
+                asked.append(p["email"])
+        if grant_ids:
+            store.grant_many(dev["id"], grant_ids)
+            store.audit(actor(), "signed_in",
+                        f"{', '.join(signed)[:700]} on {dev['name']} (take-over)")
+        if asked:
+            store.audit(actor(), "takeover_requested",
+                        f"{', '.join(asked)[:700]} on {dev['name']}")
+        return signed, asked
+
+    def takeable(dev) -> set[str]:
+        """Accounts "take over all" covers on *dev*: every one its user added,
+        except those left personal on purpose or already waiting."""
+        return {p["email"] for p in device_view(dev)["personal_rows"]
+                if not (p["takeover"] and p["takeover"]["status"]
+                        in ("pending", "ignored", "assigned"))}
+
+    def takeover_flash(signed: list[str], asked: list[str], where: str) -> None:
+        if signed:
+            flash(f"{len(signed)} account(s) signed in on {where} with the "
+                  "password kept in Mailboxes, within a minute of the PC being "
+                  "online.", "ok")
+        if asked:
+            flash(f"{len(asked)} account(s) aren't in Mailboxes, so {where} is "
+                  "asked to hand over the password saved there. If it has "
+                  "none, add those under Mailboxes (Import) and take them "
+                  "over again.", "ok")
+        if not (signed or asked):
+            flash("Nothing to take over. A Google or Microsoft account must be "
+                  "added under Mailboxes first.", "bad")
+
     @app.post("/devices/<device_id>/takeover")
     def device_takeover(device_id):
         dev = store.device(device_id) or abort(404)
         if dev["status"] != "approved":
             flash("Approve the PC first.", "bad")
             return redirect(url_for("device_page", device_id=device_id))
-        rows = device_view(dev)["personal_rows"]
         if request.form.get("all"):
-            wanted = {p["email"] for p in rows if not (
-                p["takeover"] and p["takeover"]["status"] in ("pending", "ignored"))}
+            wanted = takeable(dev)
         else:
             wanted = {(request.form.get("email") or "").strip().lower()}
-        asked = []
-        for p in rows:
-            if p["email"] in wanted and p["kind"] == "password":
-                store.mark_takeover(dev["id"], p["email"], "pending")
-                asked.append(p["email"])
-        if not asked:
-            flash("Nothing to take over: that account isn't on the PC, or it "
-                  "signs in with Google or Microsoft (add those under "
-                  "Mailboxes instead).", "bad")
-        else:
-            store.audit(actor(), "takeover_requested",
-                        f"{', '.join(asked)} on {dev['name']}")
-            flash(f"The person using {dev['name']} is asked to allow it within "
-                  "a minute (when AMail is open). The result shows here.", "ok")
+        signed, asked = take_over(dev, wanted)
+        takeover_flash(signed, asked, dev["name"])
         return redirect(url_for("device_page", device_id=device_id))
+
+    @app.post("/takeover-all")
+    def takeover_all():
+        """Every account users added, on every approved PC, at once."""
+        signed, asked, pcs = [], [], 0
+        for dev in store.devices():
+            if dev["status"] != "approved":
+                continue
+            s, a = take_over(dev, takeable(dev))
+            if s or a:
+                pcs += 1
+            signed += s
+            asked += a
+        takeover_flash(signed, asked, f"{pcs} PC(s)" if pcs else "the PCs")
+        return redirect(url_for("dashboard"))
 
     @app.post("/devices/<device_id>/takeover/cancel")
     def device_takeover_cancel(device_id):

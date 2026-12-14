@@ -101,7 +101,7 @@
 <section>
   <h2>Accounts the user added</h2>
   {% if v.personal_rows %}
-  <p class="dim">Set up on the PC by the person using it, with their own password. Take one over to make it a company mailbox: AMail asks them to allow it, then the saved password moves to this server and off the PC.</p>
+  <p class="dim">Set up on the PC by the person using it. Take one over to make it a company mailbox. If it's already in <a href="{{ url_for('mailboxes') }}">Mailboxes</a>, the PC signs it in with the password kept there. If not, the PC is asked to hand over the password it saved.</p>
   <table class="tbl">
     <thead><tr><th>Account</th><th>Signs in with</th><th>Hand-over</th><th></th></tr></thead>
     <tbody>
@@ -116,7 +116,8 @@
         {% elif t and t.status == 'failed' %}<span class="st bad">Failed: {{ t.note }}</span>
         {% elif t and t.status == 'ignored' %}<span class="st off">Left personal</span>
         {% elif t and t.status == 'done' %}<span class="st ok">Handed over, PC switching</span>
-        {% elif p.kind != 'password' %}<span class="dim">Can't be handed over. Add it under <a href="{{ url_for('mailboxes') }}">Mailboxes</a> with {{ 'Google' if p.kind == 'google' else 'Microsoft' }} sign-in, then sign this PC in.</span>
+        {% elif t and t.status == 'assigned' %}<span class="st ok">Signing in with the password in Mailboxes</span>
+        {% elif p.kind != 'password' and not p.in_mailboxes %}<span class="dim">Can't be handed over. Add it under <a href="{{ url_for('mailboxes') }}">Mailboxes</a> with {{ 'Google' if p.kind == 'google' else 'Microsoft' }} sign-in, then sign this PC in.</span>
         {% else %}<span class="dim">Not asked</span>{% endif %}
       </td>
       <td class="act">
@@ -125,7 +126,7 @@
           <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="email" value="{{ p.email }}">
           <button class="small">Withdraw</button>
         </form>
-        {% elif p.kind == 'password' %}
+        {% elif p.kind == 'password' or p.in_mailboxes %}
         <form method="post" action="{{ url_for('device_takeover', device_id=v.d.id) }}" class="inline">
           <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="email" value="{{ p.email }}">
           <button class="primary small">Take over</button>
@@ -142,11 +143,11 @@
     {% endfor %}
     </tbody>
   </table>
-  {% set askable = v.personal_rows|selectattr('kind', 'equalto', 'password')|list %}
+  {% set askable = v.personal_rows %}
   {% if askable|length > 1 %}
   <form method="post" action="{{ url_for('device_takeover', device_id=v.d.id) }}" class="actions">
     <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="all" value="1">
-    <button>Take over all password accounts</button>
+    <button>Take over all</button>
   </form>
   {% endif %}
   {% else %}<p class="dim">None. Every account on this PC is managed by you.</p>{% endif %}

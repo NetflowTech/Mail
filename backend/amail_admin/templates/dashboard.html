@@ -38,6 +38,24 @@
 </div>
 {% endif %}
 
+{% if takeover.ready or takeover.need %}
+<div class="attention">
+  <h2>Take over the accounts users added</h2>
+  <p>{{ (takeover.ready + takeover.need)|length }} account(s) on your PCs were added by the people using them.
+  {% if takeover.ready %}<b>{{ takeover.ready|length }}</b> are in Mailboxes already: taking over signs them in on their PCs with the password kept there, with nothing needed from the PC (also when it has no password saved).{% endif %}
+  {% if takeover.need %}<b>{{ takeover.need|length }}</b> aren't in Mailboxes: their PC is asked to hand over the password it saved. If a PC has none, add those accounts under <a href="{{ url_for('mailboxes') }}">Mailboxes</a> (Import, email:password per line), then take over again.{% endif %}</p>
+  {% if takeover.need %}
+  <details><summary>Not in Mailboxes yet ({{ takeover.need|length }})</summary>
+    <textarea readonly rows="{{ [takeover.need|length, 8]|min }}" style="width:100%">{{ takeover.need|join('\n') }}</textarea>
+  </details>
+  {% endif %}
+  <form method="post" action="{{ url_for('takeover_all') }}" class="actions">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="primary">Take over all {{ (takeover.ready + takeover.need)|length }} on every PC</button>
+  </form>
+</div>
+{% endif %}
+
 {% if not grid and (views or q) %}
 <form method="get" class="row-form" style="margin: 0 0 16px">
   <label>Find a mailbox <input name="q" value="{{ q }}" placeholder="address or name"></label>
