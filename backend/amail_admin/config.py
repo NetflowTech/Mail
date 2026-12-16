@@ -41,6 +41,11 @@ class Config:
     # header the client might send itself would let it pick its own address
     # and so dodge every rate limit.
     proxy_header: str = "X-Forwarded-For"
+    # Cloudflare Access in front of the panel's public hostname (see
+    # cf_access.py). Unset: the panel refuses every visitor that comes
+    # through the tunnel from outside the admin networks.
+    access_team: str = ""
+    access_aud: tuple = ()
     # How often PCs check in (seconds). A PC is "online" if it checked in within
     # ONLINE_FACTOR intervals.
     checkin_interval: int = 30
@@ -99,6 +104,10 @@ def from_env() -> Config:
         trusted_proxies=_networks(os.environ.get("AMAIL_TRUSTED_PROXIES"),
                                   LOOPBACK),
         proxy_header=(os.environ.get("AMAIL_PROXY_HEADER") or "X-Forwarded-For").strip(),
+        access_team=(os.environ.get("AMAIL_ACCESS_TEAM") or "").strip(),
+        access_aud=tuple(a.strip() for a in
+                         (os.environ.get("AMAIL_ACCESS_AUD") or "").split(",")
+                         if a.strip()),
         checkin_interval=int(os.environ.get("AMAIL_CHECKIN_INTERVAL", "30")),
         event_days=int(os.environ.get("AMAIL_EVENT_DAYS", "90")),
     )

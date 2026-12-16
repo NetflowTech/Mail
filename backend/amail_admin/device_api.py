@@ -26,7 +26,6 @@ needs to keep using its managed mailboxes (see the app's 7-day limit).
 from __future__ import annotations
 
 import hmac
-import ipaddress
 import json
 import logging
 import re
@@ -36,6 +35,7 @@ import time
 from flask import Flask, jsonify, request
 
 from . import crypto
+from .clientaddr import client_ip as _client_ip
 from .ratelimit import RateLimiter
 from .store import Store
 
@@ -77,24 +77,8 @@ def create_device_app(store: Store, master_key: bytes, checkin_interval: int,
     def client_ip() -> str:
         """The caller's address. A forwarded address is believed only when the
         request came from a configured tunnel / proxy."""
-        peer = request.remote_addr or ""
-        try:
-            peer_ip = ipaddress.ip_address(peer)
-        except ValueError:
-            return peer
-        if any(peer_ip in net for net in trusted_proxies):
-            # Only the configured header. A client can send any header it
-            # likes; the proxy overwrites (or appends to) this one, so the
-            # last X-Forwarded-For entry is the proxy's own observation.
-            fwd = request.headers.get(proxy_header, "")
-            if proxy_header.lower() == "x-forwarded-for":
-                fwd = fwd.split(",")[-1]
-            fwd = fwd.strip()
-            try:
-                return str(ipaddress.ip_address(fwd))
-            except ValueError:
-                pass
-        return peer
+        return _client_ip(request.remote_addr or "", request.headers,
+                          trusted_proxies, proxy_header)
 
     def lease_for(device_id: str) -> dict:
         return crypto.sign_lease(signing_key, device_id, time.time())

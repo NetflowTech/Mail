@@ -1,8 +1,11 @@
-"""The admin panel: office network only, admin login with two-step sign-in,
-no JavaScript.
+"""The admin panel: office network, or anywhere through Cloudflare Access;
+admin login with two-step sign-in, no JavaScript.
 
 Protections:
   • answers only the configured admin networks (private ranges by default),
+    and visitors through the tunnel (cloudflared on this machine) only with
+    a valid Cloudflare Access token (cf_access.py), checked here so a
+    switched-off or misconfigured Access still keeps the internet out,
   • scrypt-hashed passwords plus a mandatory authenticator code (TOTP); each
     code works once; attempts are rate-limited per address,
   • sessions live on the server: signing out, or a password change, ends them;
@@ -40,6 +43,9 @@ from markupsafe import Markup
 
 from . import crypto
 from . import oauth
+from .cf_access import HEADER as ACCESS_HEADER
+from .cf_access import AccessVerifier
+from .clientaddr import forwarded_ip
 from .config import ONLINE_FACTOR, Config
 from .ratelimit import RateLimiter
 from .store import Store
@@ -56,6 +62,11 @@ GRID_MAX = 12                  # more mailboxes than this: the overview lists PC
 PICK_MAX = 200                 # mailboxes offered at once on a PC's page
 PASSWORD_BATCH = 200           # new passwords per "Update passwords" paste
 MAILHOST_KEYS = ("imap_host", "imap_port", "smtp_host", "smtp_port")
+# Any of these on a request from the tunnel's address marks it as a visitor
+# through the tunnel, even when it names no usable client address: such a
+# request must never pass as this machine itself.
+TUNNEL_HEADERS = ("Cf-Ray", "Cf-Connecting-Ip", "Cf-Visitor", ACCESS_HEADER,
+                  "X-Forwarded-For", "Forwarded")
 
 
 def parse_import(text: str) -> tuple[list[dict], list[str]]:
@@ -274,7 +285,8 @@ def limit_key(addr: str | None = None) -> str:
     """What a login limit counts against. An IPv4 address as is; an IPv6
     address as its /64, since a machine on a LAN can give itself any
     address in its /64 at will."""
-    addr = request.remote_addr if addr is None else addr
+    if addr is None:
+        addr = getattr(request, "client_ip", None) or request.remote_addr
     try:
         ip = ipaddress.ip_address(addr or "")
     except ValueError:
@@ -445,7 +457,11 @@ def oauth_clients(store: Store) -> dict:
 def create_panel_app(cfg: Config, store: Store, master_key: bytes,
                      session_key: bytes, signing_pub: bytes,
                      limiter: RateLimiter | None = None,
-                     mailbox_tester=test_mailbox, oauth_api=oauth) -> Flask:
+                     mailbox_tester=test_mailbox, oauth_api=oauth,
+                     access: AccessVerifier | None = None) -> Flask:
+    """*access*: checks Cloudflare Access tokens; by default built from
+    cfg.access_team / cfg.access_aud (none configured: no visitor through the
+    tunnel gets in from outside the admin networks)."""
     app = Flask(__name__)
     app.secret_key = session_key
     app.config.update(
@@ -461,6 +477,7 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
     build = build_info()
     app.jinja_env.filters["when"] = when
     limiter = limiter or RateLimiter()
+    access = access or AccessVerifier(cfg.access_team, cfg.access_aud)
     online_window = cfg.checkin_interval * ONLINE_FACTOR
 
     # Half-finished steps (a new authenticator secret being set up, a Google /
@@ -510,9 +527,36 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
 
     # ----- request guards -----
 
+    def admit() -> bool:
+        """Sets request.client_ip (the real visitor) and request.via (the
+        Cloudflare Access email of a visitor through the tunnel); False when
+        the visitor may not open the panel at all."""
+        peer = request.remote_addr or ""
+        fwd = forwarded_ip(peer, request.headers, cfg.trusted_proxies,
+                           cfg.proxy_header)
+        tunnel = fwd is not None or (
+            ip_in(peer, cfg.trusted_proxies)
+            and any(h in request.headers for h in TUNNEL_HEADERS))
+        request.via = ""
+        if not tunnel:
+            request.client_ip = peer
+            return ip_in(peer, cfg.admin_networks)
+        request.client_ip = fwd or "tunnel"
+        claims = access.verify(request.headers.get(ACCESS_HEADER, ""))
+        if claims is not None:
+            request.via = str(claims.get("email") or claims.get("sub")
+                              or "cloudflare-access")[:120]
+            return True
+        return ip_in(fwd or "", cfg.admin_networks)
+
+    def where() -> str:
+        """The visitor, for the activity log."""
+        via = f" via={request.via}" if request.via else ""
+        return f"ip={request.client_ip}{via}"
+
     @app.before_request
     def _guard():
-        if not ip_in(request.remote_addr or "", cfg.admin_networks):
+        if not admit():
             abort(403)
         user = current_user()
         request.admin = user
@@ -655,7 +699,6 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
     @app.route("/login", methods=["GET", "POST"])
     def login():
         if request.method == "POST":
-            ip = request.remote_addr or ""
             # Limited per address (an IPv6 /64, so a LAN machine can't dodge
             # it by changing its address). Not per username, and no ceiling
             # for everyone together: either would let a few machines on the
@@ -677,7 +720,7 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
                 if not row["totp_secret"]:
                     stash("totp", {"secret": crypto.new_totp_secret()})
                 return redirect(url_for("login_code"))
-            store.audit("panel", "login_failed", f"user={user[:60]} ip={ip}")
+            store.audit("panel", "login_failed", f"user={user[:60]} {where()}")
             flash("Wrong username or password.", "bad")
         return render_template("login.html")
 
@@ -700,7 +743,6 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
             session.clear()
             return redirect(url_for("login"))
         if request.method == "POST":
-            ip = request.remote_addr or ""
             if not limiter.allow(f"code:{limit_key()}", 10, 900):
                 flash("Too many attempts. Wait 15 minutes.", "bad")
                 session.clear()
@@ -727,9 +769,9 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
             if accepted:
                 unstash("totp", pop=True)
                 start_session(row["username"])
-                store.audit(f"admin:{row['username']}", "login", f"ip={ip}")
+                store.audit(f"admin:{row['username']}", "login", where())
                 return redirect(url_for("dashboard"))
-            store.audit("panel", "code_failed", f"user={row['username']} ip={ip}")
+            store.audit("panel", "code_failed", f"user={row['username']} {where()}")
             flash("That code isn't right. Use the current code from your "
                   "authenticator app.", "bad")
         setup = None

@@ -317,6 +317,128 @@ def test_panel_refuses_addresses_outside_the_admin_networks(env, tmp_path):
     assert lan(app, "192.168.10.5").get("/login").status_code == 200
 
 
+# ----- panel: from anywhere, through the tunnel and Cloudflare Access -----
+
+def _access(team="credesk", aud="aud-panel"):
+    """An AccessVerifier with a made-up Cloudflare signing key, and a function
+    that makes tokens with it."""
+    import base64
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    from amail_admin.cf_access import AccessVerifier
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    fetched = []
+
+    def fetch(url):
+        fetched.append(url)
+        return {"k1": key.public_key()}
+
+    def token(signer=key, kid="k1", alg="RS256", **claims):
+        def enc(d):
+            return base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
+        body = {"aud": [aud], "iss": "https://credesk.cloudflareaccess.com",
+                "email": "boss@cred-desk.com", "exp": time.time() + 600,
+                "iat": time.time(), "nbf": time.time()}
+        body.update(claims)
+        signing = f"{enc({'alg': alg, 'kid': kid})}.{enc(body)}"
+        sig = signer.sign(signing.encode(), padding.PKCS1v15(), hashes.SHA256())
+        return signing + "." + base64.urlsafe_b64encode(sig).rstrip(b"=").decode()
+
+    return AccessVerifier(team, [aud], fetch=fetch), token, fetched
+
+
+def _tunnel_panel(env, access=None):
+    import ipaddress
+    cfg = Config(data_dir=env["cfg"].data_dir,
+                 trusted_proxies=(ipaddress.ip_network("127.0.0.1/32"),),
+                 proxy_header="CF-Connecting-IP")
+    return create_panel_app(cfg, env["store"], env["master"], b"k" * 32,
+                            b"s" * 32, RateLimiter(), access=access)
+
+
+def _via_tunnel(app, visitor="203.0.113.5", token=None):
+    c = lan(app, "127.0.0.1")
+    c.environ_base["HTTP_CF_CONNECTING_IP"] = visitor
+    c.environ_base["HTTP_CF_RAY"] = "8f00aa-DXB"
+    if token:
+        c.environ_base["HTTP_CF_ACCESS_JWT_ASSERTION"] = token
+    return c
+
+
+def test_tunnel_visitors_are_refused_without_cloudflare_access(env):
+    """Before 1.3.0 a visitor through the tunnel looked like 127.0.0.1 and
+    passed the office check. Without Access set up, they must be refused."""
+    app = _tunnel_panel(env)
+    assert _via_tunnel(app).get("/login").status_code == 403
+    # Through the tunnel without a usable address: still a tunnel visitor.
+    c = lan(app, "127.0.0.1")
+    c.environ_base["HTTP_CF_RAY"] = "8f00aa-DXB"
+    assert c.get("/login").status_code == 403
+    # A browser on the server itself, and the office, still get in.
+    assert lan(app, "127.0.0.1").get("/login").status_code == 200
+    assert lan(app, "192.168.1.20").get("/login").status_code == 200
+
+
+def test_tunnel_visitors_need_a_genuine_access_token(env):
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    verifier, token, fetched = _access()
+    app = _tunnel_panel(env, verifier)
+    assert _via_tunnel(app, token=token()).get("/login").status_code == 200
+    assert fetched == ["https://credesk.cloudflareaccess.com/cdn-cgi/access/certs"]
+    other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    for bad in (None, "garbage", "a.b.c", token(signer=other_key),
+                token(aud=["another-app"]), token(aud="another-app"),
+                token(iss="https://evil.cloudflareaccess.com"),
+                token(exp=time.time() - 3600), token(nbf=time.time() + 3600),
+                token(kid="unknown"), token(alg="HS256"), token(exp=None)):
+        assert _via_tunnel(app, token=bad).get("/login").status_code == 403, bad
+    # A token on a direct connection from the internet is no way in either.
+    c = lan(app, "8.8.8.8")
+    c.environ_base["HTTP_CF_ACCESS_JWT_ASSERTION"] = token()
+    assert c.get("/login").status_code == 403
+
+
+def test_tunnel_sign_in_works_and_logs_the_real_visitor(env):
+    verifier, token, _ = _access()
+    app = _tunnel_panel(env, verifier)
+    c = _via_tunnel(app, "203.0.113.5", token())
+    login(c, env)
+    assert c.get("/").status_code == 200
+    rows = [r for r in env["store"].audit_log(50) if r["action"] == "login"]
+    assert "ip=203.0.113.5 via=boss@cred-desk.com" in rows[0]["detail"]
+
+
+def test_tunnel_login_limit_counts_each_real_visitor(env):
+    verifier, token, _ = _access()
+    app = _tunnel_panel(env, verifier)
+    tok = token()
+
+    def attempt(visitor):
+        c = _via_tunnel(app, visitor, tok)
+        t = csrf_in(c.get("/login").get_data(as_text=True))
+        return c.post("/login", data={"csrf": t, "username": "admin",
+                                      "password": "wrong"}).status_code
+    for _ in range(10):
+        assert attempt("203.0.113.5") != 429
+    assert attempt("203.0.113.5") == 429
+    assert attempt("198.51.100.7") != 429      # another admin isn't locked out
+
+
+def test_access_team_name_and_settings(monkeypatch, tmp_path):
+    from amail_admin.cf_access import AccessVerifier, team_domain
+    from amail_admin.config import from_env
+    assert team_domain("credesk") == "credesk.cloudflareaccess.com"
+    assert team_domain("https://CredDesk.cloudflareaccess.com/") == "creddesk.cloudflareaccess.com"
+    assert not AccessVerifier("", ["x"]).configured
+    assert not AccessVerifier("credesk", [" "]).configured
+    assert AccessVerifier("credesk", ["x"]).verify("a.b.c") is None
+    monkeypatch.setenv("AMAIL_ADMIN_DATA", str(tmp_path))
+    monkeypatch.setenv("AMAIL_ACCESS_TEAM", "credesk")
+    monkeypatch.setenv("AMAIL_ACCESS_AUD", "aaa, bbb")
+    cfg = from_env()
+    assert cfg.access_team == "credesk" and cfg.access_aud == ("aaa", "bbb")
+
+
 def test_password_alone_is_not_enough(env):
     c = lan(env["panel_app"])
     tok = csrf_in(c.get("/login").get_data(as_text=True))

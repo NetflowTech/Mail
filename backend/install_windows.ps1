@@ -24,6 +24,9 @@
               machine (the port is then not opened in the firewall).
   -TunnelHostname  publish the PC port through this machine's existing
               Cloudflare Tunnel under this name (deploy\windows\add-tunnel-route.ps1).
+              The admin panel goes on the tunnel separately, behind Cloudflare
+              Access: deploy\windows\publish-panel.ps1 (its settings are kept
+              when this installer runs again).
   -Python     the python.exe to build the backend's environment from, when
               the one the "py" launcher picks isn't right (for example a
               copy bundled with another program). Must be installed for
@@ -162,6 +165,13 @@ if ($TrustedProxies) {
 }
 if ($DeviceHost -ne "0.0.0.0") {
     $ProxyLines += "set AMAIL_DEVICE_HOST=$DeviceHost`r`n"
+}
+# Keep the Cloudflare Access settings publish-panel.ps1 added (the panel's access from
+# outside the office). Without them the panel refuses everyone through the tunnel.
+if (Test-Path $Runner) {
+    foreach ($l in (Get-Content $Runner | Where-Object { $_ -match '^set AMAIL_ACCESS_(TEAM|AUD)=\S' })) {
+        $ProxyLines += "$l`r`n"
+    }
 }
 @"
 @echo off

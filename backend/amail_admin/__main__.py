@@ -220,6 +220,12 @@ def cmd_run(_args) -> int:
         t.start()
     logging.info("Device API on https://%s:%s, admin panel on https://%s:%s",
                  cfg.device_host, cfg.device_port, cfg.admin_host, cfg.admin_port)
+    if cfg.access_team and cfg.access_aud:
+        logging.info("Admin panel through the tunnel: Cloudflare Access team %s",
+                     cfg.access_team)
+    else:
+        logging.info("Admin panel through the tunnel: off (AMAIL_ACCESS_TEAM / "
+                     "AMAIL_ACCESS_AUD not set); office networks only")
     try:
         for t in threads:
             t.join()

@@ -1,13 +1,15 @@
-# Publishes the PC port (8443) through the server's existing Cloudflare Tunnel (the one the
-# other cred-desk.com apps use), the same way their deploy scripts do:
+# Publishes a backend port through the server's existing Cloudflare Tunnel (the one the
+# other cred-desk.com apps use), the same way their deploy scripts do: the PC port (8443),
+# or the admin panel (8444, through publish-panel.ps1):
 #   1. add the hostname to config.yml above the catch-all line, pointing at
 #      https://127.0.0.1:8443 with noTLSVerify (the backend uses its own certificate;
 #      PCs see Cloudflare's instead). A dated backup of config.yml is kept next to it.
 #   2. check the file with "cloudflared tunnel ingress validate" (restores the backup if it fails),
 #   3. create the DNS record:  cloudflared tunnel route dns <tunnel> amail.cred-desk.com
 #   4. restart the cloudflared service.
-# Only ever the PC port. The admin panel (8444) must stay off the tunnel: through it every
-# visitor would look like this machine and pass the panel's office-network check.
+# The admin panel (8444) is refused unless the backend is 1.3.0 or newer and run_server.cmd
+# sets AMAIL_ACCESS_TEAM and AMAIL_ACCESS_AUD: older backends saw every tunnel visitor as
+# this machine and let them past the office-network check. Use publish-panel.ps1 for it.
 # Safe to run again: it does nothing if the hostname is already in config.yml.
 # Run as Administrator (install_windows.ps1 calls it with -TunnelHostname).
 param(
@@ -17,6 +19,20 @@ param(
 $ErrorActionPreference = "Continue"     # cloudflared writes to stderr; check $LASTEXITCODE instead
 function Ok($m)   { Write-Host "  [ok] $m" -ForegroundColor Green }
 function Warn($m) { Write-Warning $m }
+$Panel = ($Port -eq 8444)
+if ($Panel) {
+    # Never put the panel on the tunnel without the backend's own Access check.
+    $backend = (Resolve-Path "$PSScriptRoot\..\..").Path
+    $init = Get-Content "$backend\amail_admin\__init__.py" -Raw
+    $ver = if ($init -match '__version__\s*=\s*"([0-9.]+)"') { [version]$Matches[1] } else { [version]"0.0" }
+    if ($ver -lt [version]"1.3.0") {
+        Warn "This backend is $ver. The admin panel may only go on the tunnel from 1.3.0 on."; exit 1
+    }
+    $runner = Get-Content "$backend\run_server.cmd" -Raw -ErrorAction SilentlyContinue
+    if ($runner -notmatch '(?m)^set AMAIL_ACCESS_TEAM=\S' -or $runner -notmatch '(?m)^set AMAIL_ACCESS_AUD=\S') {
+        Warn "run_server.cmd doesn't set AMAIL_ACCESS_TEAM and AMAIL_ACCESS_AUD. Run publish-panel.ps1 instead."; exit 1
+    }
+}
 function Manual {
     Write-Host ""
     Write-Host "  To finish by hand, add this to the tunnel's config.yml, above the '- service: http_status:404' line:"
@@ -95,6 +111,33 @@ if ($tunnel) {
 Restart-Service -Name $svc.Name
 Ok "restarted $($svc.Name)"
 Start-Sleep -Seconds 10
+if ($Panel) {
+    # Signed out, Cloudflare Access must answer with its own sign-in page (a redirect to
+    # <team>.cloudflareaccess.com), never with the panel.
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $resp = $null
+    try {
+        $req = [System.Net.HttpWebRequest]::Create("https://$Hostname/login")
+        $req.AllowAutoRedirect = $false
+        $req.Timeout = 15000
+        try { $resp = $req.GetResponse() } catch [System.Net.WebException] { $resp = $_.Exception.Response }
+    } catch { }
+    if (-not $resp) {
+        Warn "https://$Hostname didn't answer yet. New DNS records can take a few minutes; try it in a browser shortly."
+    } else {
+        $code = [int]$resp.StatusCode
+        $loc = "$($resp.Headers['Location'])"
+        $resp.Close()
+        if ($loc -match 'cloudflareaccess\.com') {
+            Ok "https://$Hostname asks for the Cloudflare Access sign-in first"
+        } elseif ($code -eq 403) {
+            Warn "https://$Hostname answers 403: Cloudflare Access isn't in front of it yet, so the panel refuses everyone from outside. Add the Access application for $Hostname (Zero Trust -> Access -> Applications)."
+        } else {
+            Warn "https://$Hostname answered $code without the Cloudflare Access sign-in. Check the Access application for $Hostname."
+        }
+    }
+    exit 0
+}
 try {
     $h = Invoke-RestMethod "https://$Hostname/api/v1/health" -TimeoutSec 15
     Ok "https://$Hostname is live: $($h | ConvertTo-Json -Compress)"

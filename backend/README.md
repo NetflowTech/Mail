@@ -143,11 +143,38 @@ confirm.
 | Port | What | Who should reach it |
 |------|------|---------------------|
 | 8443 | Device API: PCs join and check in | Every AMail PC, including remote ones |
-| 8444 | Admin panel | The office network only (the installer's firewall rule, and the panel itself, refuse other addresses) |
+| 8444 | Admin panel | The office network (the installer's firewall rule, and the panel itself, refuse other addresses), plus, if you set it up, admins anywhere through the tunnel behind Cloudflare Access (see "The admin panel from anywhere") |
 
 Both use HTTPS with the server's own certificate. PCs trust only that
 certificate: its fingerprint is in the setup code. Your browser warns once
 about the panel's certificate. That warning is expected.
+
+### The admin panel from anywhere
+
+From 1.3.0 the panel can be opened from outside the office through the
+server's Cloudflare Tunnel, behind Cloudflare Access: Cloudflare asks for an
+allowed email (a one-time code, or Google) before anyone reaches the panel,
+and the panel's own password and authenticator code follow.
+
+1. In Cloudflare Zero Trust: Access -> Applications -> Add -> Self-hosted,
+   domain `admin.cred-desk.com`, with a policy that allows only the admins'
+   emails. Copy the application's "Application Audience (AUD) Tag", and note
+   the team name (the part before `.cloudflareaccess.com`).
+2. On the server, in PowerShell as Administrator:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\deploy\windows\publish-panel.ps1 -AccessTeam <team> -AccessAud <AUD tag>
+   ```
+
+   It writes `AMAIL_ACCESS_TEAM` and `AMAIL_ACCESS_AUD` into
+   `run_server.cmd`, restarts the backend, adds the hostname to the tunnel
+   and checks that Cloudflare asks for the sign-in first.
+
+The panel checks Cloudflare's signed token on every request itself: if
+Access is ever switched off or misconfigured, visitors through the tunnel
+are refused, not let through. Without those two settings it refuses
+everyone through the tunnel. The office address keeps working as before.
+Sign-in attempts are limited, and logged, per real visitor address.
 
 ### Remote PCs
 
@@ -166,8 +193,9 @@ PCs outside the office must reach port 8443. Choose one of these:
   `run_server.cmd`) to its address. The backend then logs, and rate-limits,
   each PC's real address instead of the proxy's. It reads that address from
   one header only: `X-Forwarded-For` by default (nginx, Caddy, most
-  tunnels); for Cloudflare set `AMAIL_PROXY_HEADER=CF-Connecting-IP`. Only
-  point a tunnel at port 8443, never at 8444.
+  tunnels); for Cloudflare set `AMAIL_PROXY_HEADER=CF-Connecting-IP`. Port
+  8444 goes on a tunnel only behind Cloudflare Access, with
+  `publish-panel.ps1` (below).
 
   On a server that already runs a Cloudflare Tunnel from a `config.yml`,
   the installer does all of this in one go:
