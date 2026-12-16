@@ -616,10 +616,48 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
     def is_online(dev) -> bool:
         return bool(dev["last_seen"]) and time.time() - dev["last_seen"] < online_window
 
+    def working_on() -> dict[str, list[tuple[str, str]]]:
+        """email -> [(PC id, PC name)] of the online PCs where that company
+        mailbox is signed in and syncing right now. Worked out once per page."""
+        cached = getattr(request, "_working_on", None)
+        if cached is not None:
+            return cached
+        out: dict[str, list[tuple[str, str]]] = {}
+        for dev in store.devices():
+            if dev["status"] != "approved" or not is_online(dev):
+                continue
+            for r in json.loads(dev["report"] or "[]"):
+                if r.get("managed") and r.get("status") == "running":
+                    out.setdefault(str(r.get("email", "")).lower(), []).append(
+                        (dev["id"], dev["name"]))
+        request._working_on = out
+        return out
+
+    def refused_here(state: dict, m, dev) -> dict:
+        """"Wrong password" on one PC while the very same password works on
+        another isn't a wrong password: the mail host refused this PC once
+        (too many sign-ins at the same moment, a short block) and AMail stops
+        retrying after a refused sign-in. Say so, and what fixes it."""
+        if m is None or m["auth"] != "password" or not state["label"].startswith(
+                "Wrong password"):
+            return state
+        others = [name for did, name in working_on().get(m["email"].lower(), [])
+                  if did != dev["id"]]
+        if not others:
+            return state
+        names = ", ".join(others[:3]) + (" and others" if len(others) > 3 else "")
+        return dict(state, label=state["label"].replace(
+            "Wrong password", "Sign-in refused on this PC"),
+            hint=f"The same password works on {names}, so it isn't wrong. The "
+                 "mail host turned this PC away once (often too many sign-ins "
+                 "at the same moment) and AMail stopped trying. Press \"Try "
+                 "again on every PC\" on the mailbox's page, or restart AMail "
+                 "on this PC.")
+
     def device_view(dev) -> dict:
         """A device plus the state of every account on it."""
-        import json
-        report = {a["email"]: a for a in json.loads(dev["report"] or "[]")}
+        report = {str(a.get("email", "")).lower(): a
+                  for a in json.loads(dev["report"] or "[]")}
         online = is_online(dev)
         rows = []
         granted = set()
@@ -627,7 +665,8 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
             email = m["email"].lower()
             granted.add(email)
             r = report.get(email)
-            state = account_state(m, r, online, dev["last_seen"])
+            state = refused_here(
+                account_state(m, r, online, dev["last_seen"]), m, dev)
             rows.append({"mailbox": m, "email": email, "granted": True,
                          "error": (r or {}).get("error") or "", **state})
         for email, r in report.items():
@@ -1404,6 +1443,15 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
         states = {x["d"]["id"]: x for x in states_by_mailbox().get(mailbox_id, [])}
         return render_template("mailbox.html", m=m, on=on, others=others,
                                online=is_online, states=states)
+
+    @app.post("/mailboxes/<int:mailbox_id>/resend")
+    def mailbox_resend(mailbox_id):
+        m = store.mailbox(mailbox_id) or abort(404)
+        store.bump_mailbox(mailbox_id)
+        store.audit(actor(), "mailbox_resent", m["email"])
+        flash("Sent again. Every PC with this mailbox reconnects it within a "
+              "minute of being online, and tries to sign in again.", "ok")
+        return redirect(url_for("mailbox_page", mailbox_id=mailbox_id))
 
     @app.post("/mailboxes/<int:mailbox_id>/edit")
     def mailbox_edit(mailbox_id):

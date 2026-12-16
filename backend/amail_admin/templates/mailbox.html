@@ -6,7 +6,8 @@
 <p class="lede">{% if m.display_name %}{{ m.display_name }}. {% endif %}{% if m.auth == 'google' %}Google sign-in.{% elif m.auth == 'microsoft' %}Microsoft sign-in.{% else %}{{ m.imap_host }}.{% endif %}</p>
 
 <section>
-  <h2>Signed in on</h2>
+  <h2>PCs with this mailbox</h2>
+  <p class="dim">The status is what each PC itself last reported.</p>
   {% if on %}
   <table class="tbl">
     <thead><tr><th>PC</th><th>Status</th><th></th></tr></thead>
@@ -25,6 +26,11 @@
     {% endfor %}
     </tbody>
   </table>
+  <form method="post" action="{{ url_for('mailbox_resend', mailbox_id=m.id) }}" class="inline">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="small">Try again on every PC</button>
+    <span class="hint">Sends the mailbox to its PCs again, nothing changed: each reconnects it within a minute and signs in again. For a PC that stopped after a refused sign-in.</span>
+  </form>
   {% else %}<p class="dim">No PC yet.</p>{% endif %}
   {% if others %}
   <div class="actions">

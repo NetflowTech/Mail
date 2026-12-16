@@ -564,6 +564,73 @@ def test_panel_flow_add_mailbox_sign_in_and_out(env):
     assert checkin(env["dev"], ptoken).get_json()["managed"] == []
 
 
+def _on_two_pcs(env, c, tok, reports):
+    """One mailbox on two approved PCs, each checking in with its report."""
+    mid = add_mailbox(env)
+    v = env["store"].mailbox(mid)["version"]
+    ids = []
+    for name, (status, error) in zip(("PC-A", "PC-B"), reports):
+        _, did, ptok, pub = enroll(env["dev"], name)
+        c.post(f"/devices/{did}/approve",
+               data={"csrf": tok, "check_code": crypto.check_code(pub)})
+        c.post(f"/devices/{did}/grant", data={"csrf": tok, "mailbox_id": mid})
+        checkin(env["dev"], ptok, [{"email": "sales@example.com", "managed": True,
+                                    "kind": "password", "version": v,
+                                    "status": status, "error": error}])
+        ids.append((did, ptok))
+    return mid, ids
+
+
+def test_refused_on_one_pc_is_not_called_a_wrong_password(env):
+    """The same password signed in on PC-B: PC-A's failed sign-in can't be a
+    wrong password, and every page must say the same thing."""
+    c = lan(env["panel_app"])
+    tok, _ = login(c, env)
+    mid, _ = _on_two_pcs(env, c, tok, [("error", "Sign-in failed"),
+                                       ("running", "")])
+    for path in ("/mailboxes", f"/mailboxes/{mid}", "/"):
+        html = c.get(path).get_data(as_text=True)
+        assert "Sign-in refused on this PC" in html, path
+        assert "Wrong password" not in html, path
+        assert "works on PC-B" in html, path
+
+
+def test_failing_everywhere_is_still_a_wrong_password(env):
+    c = lan(env["panel_app"])
+    tok, _ = login(c, env)
+    mid, _ = _on_two_pcs(env, c, tok, [("error", "Sign-in failed"),
+                                       ("error", "Sign-in failed")])
+    html = c.get(f"/mailboxes/{mid}").get_data(as_text=True)
+    assert html.count("Wrong password") == 2
+    assert "Sign-in refused" not in html
+
+
+def test_try_again_sends_the_mailbox_to_its_pcs_again(env):
+    c = lan(env["panel_app"])
+    tok, _ = login(c, env)
+    mid, ids = _on_two_pcs(env, c, tok, [("error", "Sign-in failed"),
+                                         ("running", "")])
+    before = env["store"].mailbox(mid)["version"]
+    r = c.post(f"/mailboxes/{mid}/resend", data={"csrf": tok})
+    assert r.status_code == 302
+    assert env["store"].mailbox(mid)["version"] == before + 1
+    # Each PC gets it again at its next check-in (so AMail reconnects it).
+    j = checkin(env["dev"], ids[0][1], [{"email": "sales@example.com",
+                                         "managed": True, "kind": "password",
+                                         "version": before, "status": "error",
+                                         "error": "Sign-in failed"}]).get_json()
+    assert [b["version"] for b in j["managed"] if b.get("secret")] == [before + 1]
+    assert c.post(f"/mailboxes/{mid}/resend").status_code == 400     # CSRF
+
+
+def test_pcs_page_links_each_mailbox_to_its_page(env):
+    c = lan(env["panel_app"])
+    tok, _ = login(c, env)
+    mid, (a, _) = _on_two_pcs(env, c, tok, [("running", ""), ("running", "")])
+    assert f'href="/mailboxes/{mid}"' in c.get("/pcs").get_data(as_text=True)
+    assert f'href="/mailboxes/{mid}"' in c.get(f"/devices/{a[0]}").get_data(as_text=True)
+
+
 def test_saved_password_is_never_tested_against_a_new_server(env):
     c = lan(env["panel_app"])
     tok, _ = login(c, env)

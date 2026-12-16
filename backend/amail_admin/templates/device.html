@@ -28,7 +28,7 @@
     <tbody>
     {% for a in v.accounts %}
     <tr>
-      <td><b>{{ a.email }}</b>{% if a.mailbox and a.mailbox.display_name %}<span class="sub">{{ a.mailbox.display_name }}</span>{% endif %}</td>
+      <td>{% if a.mailbox %}<a class="strong" href="{{ url_for('mailbox_page', mailbox_id=a.mailbox.id) }}">{{ a.email }}</a>{% else %}<b>{{ a.email }}</b>{% endif %}{% if a.mailbox and a.mailbox.display_name %}<span class="sub">{{ a.mailbox.display_name }}</span>{% endif %}</td>
       <td><span class="st {{ a.tone }}">{{ a.label }}</span>{% if a.hint and a.tone != 'ok' %}<span class="sub">{{ a.hint }}</span>{% endif %}</td>
       <td class="act">{% if a.granted %}
         <form method="post" action="{{ url_for('device_ungrant', device_id=v.d.id) }}">

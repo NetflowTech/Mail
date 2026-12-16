@@ -366,6 +366,12 @@ class Store:
             args.append(auth)
         self._x(sql + " WHERE id=?", tuple(args + [mailbox_id]))
 
+    def bump_mailbox(self, mailbox_id: int) -> None:
+        """Make every PC with the mailbox take it again (and reconnect it),
+        without changing anything."""
+        self._x("UPDATE mailboxes SET version=version+1, updated_at=? WHERE id=?",
+                (time.time(), mailbox_id))
+
     def delete_mailbox(self, mailbox_id: int) -> None:
         self._x("DELETE FROM mailboxes WHERE id=?", (mailbox_id,))
 
