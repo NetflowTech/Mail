@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFileDialo
                                QTabBar, QToolBar, QVBoxLayout, QWidget)
 
 from .. import activity
+from ..safe_paths import unique_path
 from .. import (approval, attachment_safety, backup, credentials, fleet,
                 google_oauth, notify, oauth, org, outbox_preview, send_errors)
 from ..license import LicenseManager
@@ -325,6 +326,7 @@ class MainWindow(QMainWindow):
         self.reader.delete_requested.connect(lambda m: self._discard(m, "delete"))
         self.reader.spam_requested.connect(lambda m: self._discard(m, "spam"))
         self.reader.attachment_clicked.connect(self._open_attachment)
+        self.reader.save_all_requested.connect(self._save_all_attachments)
         self.sidebar.settings_requested.connect(self._on_settings_requested)
         self.sidebar.remove_requested.connect(self._on_remove_requested)
         self.sidebar.remove_multi_requested.connect(self._on_remove_multi_requested)
@@ -1674,17 +1676,54 @@ class MainWindow(QMainWindow):
         if queued or self._org_declined:
             QTimer.singleShot(0, self._org_tick)     # don't wait for the timer
 
-    def _confirm_take_over(self, email: str) -> bool:
-        """The organization wants to manage an account the user added
-        themselves. Only with their say-so: a fake organization could
-        otherwise take over (and redirect) a personal account."""
+    def _can_sign_in(self, acc) -> bool:
+        """Has this PC a way to sign *acc* in: a saved password, or a Google
+        or Microsoft sign-in?"""
+        kind = self._account_kind(acc)
+        if kind != "password":
+            return True
+        return bool(credentials.get_password(acc.email))
+
+    def _confirm_take_overs(self, desired: dict, local: dict) -> None:
+        """The organization assigned mailboxes that are accounts the user
+        added themselves. Ask once for all of them; a "no" is remembered
+        (org.declined) and the loop in _apply_org_inner skips those.
+
+        Only accounts that can sign in are asked about: their password or
+        sign-in is replaced, so a fake organization could otherwise take over
+        (and redirect) a personal account that works. One with no password
+        saved here can't sign in at all, so there is nothing to lose and
+        nobody to ask: it is simply signed in with the administrator's."""
+        ask = []
+        for email, item in desired.items():
+            acc = local.get(email)
+            if (acc is None or org.is_managed(email) or not item.get("secret")
+                    or email in org.handed() or email in org.declined()):
+                continue
+            if self._can_sign_in(acc):
+                ask.append(email)
+        if not ask:
+            return
+        if not self._confirm_take_over(ask):
+            for email in ask:
+                org.set_declined(email, True)
+
+    def _confirm_take_over(self, emails: list[str]) -> bool:
+        """One question for every account the organization wants to manage."""
+        many = len(emails) > 1
+        listing = "\n".join(f"    {e}" for e in emails[:40])
+        if len(emails) > 40:
+            listing += f"\n    … and {len(emails) - 40} more"
         reply = QMessageBox.question(
             self, "Organization",
             f"Your organization ({org.server_url()}) wants to manage "
-            f"{email} on this PC.\n\n"
-            "If you allow it, your administrator sets this account's password "
-            "and servers, and can sign it out. Your downloaded email stays.\n\n"
-            "Only allow this if it's your work account and you expected it.",
+            f"{'these accounts' if many else 'this account'} on this PC:\n\n"
+            f"{listing}\n\n"
+            "If you allow it, your administrator sets the password and servers, "
+            f"and can sign {'them' if many else 'it'} out. Your downloaded email "
+            "stays.\n\n"
+            f"Only allow this if {'these are' if many else 'this is'} your work "
+            f"account{'s' if many else ''} and you expected it.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
         return reply == QMessageBox.StandardButton.Yes
@@ -1715,6 +1754,11 @@ class MainWindow(QMainWindow):
                 desired[email] = item
         removed = self._drop_managed_accounts(org.managed_emails() - set(desired))
         local = {a.email.lower(): a for a in self.db.list_accounts()}
+        # A "no" lasts while the administrator keeps assigning the mailbox:
+        # once they withdraw it, assigning it again asks again.
+        for email in org.declined() - set(desired):
+            org.set_declined(email, False)
+        self._confirm_take_overs(desired, local)
         added = changed = 0
         for email, item in desired.items():
             try:
@@ -1740,9 +1784,6 @@ class MainWindow(QMainWindow):
                 if email in org.handed():
                     org.set_handed(email, False)   # the user agreed when handing it over
                 elif email in org.declined():
-                    continue
-                elif not self._confirm_take_over(email):
-                    org.set_declined(email, True)
                     continue
             if box:
                 if not org.validate_box(email, version, box, servers):
@@ -2097,6 +2138,7 @@ class MainWindow(QMainWindow):
         win.delete_requested.connect(lambda mm: self._discard(mm, "delete"))
         win.spam_requested.connect(lambda mm: self._discard(mm, "spam"))
         win.attachment_clicked.connect(self._open_attachment)
+        win.save_all_requested.connect(self._save_all_attachments)
         win.destroyed.connect(
             lambda *_: win in self._msg_windows and self._msg_windows.remove(win))
         self._msg_windows.append(win)
@@ -2185,6 +2227,7 @@ class MainWindow(QMainWindow):
         win.forward_requested.connect(
             lambda mm: self._compose_from(mm, "forward"))
         win.attachment_clicked.connect(self._open_attachment)
+        win.save_all_requested.connect(self._save_all_attachments)
         win.destroyed.connect(
             lambda *_: win in self._msg_windows and self._msg_windows.remove(win))
         self._msg_windows.append(win)
@@ -2223,6 +2266,47 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"💾 Saved {os.path.basename(dest)}", 5000)
         except Exception as e:
             QMessageBox.warning(self, "Attachment", f"Could not save:\n{e}")
+
+    def _save_all_attachments(self, src_paths: list):
+        """Save every attachment of a mail into one folder the user picks.
+
+        Names already in the folder are kept: the copy becomes
+        "name (2).ext", so nothing the user had there is overwritten."""
+        files = [r for r in (self._safe_attachment_path(p) for p in src_paths) if r]
+        if not files:
+            QMessageBox.warning(self, "Attachments",
+                                "Those attachment files are no longer available.")
+            return
+        downloads = os.path.join(os.path.expanduser("~"), "Downloads")
+        start = downloads if os.path.isdir(downloads) else os.path.expanduser("~")
+        folder = QFileDialog.getExistingDirectory(
+            self, f"Save {len(files)} attachments to folder", start)
+        if not folder:
+            return
+        saved, failed = [], []
+        for real in files:
+            name = os.path.basename(real)
+            try:
+                dest = unique_path(folder, name)
+                shutil.copyfile(real, dest)
+                attachment_safety.mark_from_internet(dest)
+                saved.append(dest)
+                activity.record_message(getattr(self.reader, "_current", None),
+                                        "attachment_saved", name=name)
+            except Exception as e:
+                failed.append(f"{name}: {e}")
+        missing = len(src_paths) - len(files)
+        if failed or missing:
+            msg = f"Saved {len(saved)} of {len(src_paths)} attachments."
+            if missing:
+                msg += f"\n{missing} no longer available."
+            if failed:
+                msg += "\n\nCould not save:\n" + "\n".join(failed)
+            QMessageBox.warning(self, "Attachments", msg)
+        if saved:
+            self.statusBar().showMessage(
+                f"💾 Saved {len(saved)} attachment{'s' if len(saved) != 1 else ''} "
+                f"to {os.path.basename(folder.rstrip(os.sep)) or folder}", 6000)
 
     def _schedule_unread_reminder(self, msg_id: int):
         """Card was dismissed with ✕ — check again after the user-chosen delay;

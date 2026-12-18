@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% import "_macros.html" as ui with context %}
+{% block title %}Search: {{ q }} · AMail Admin{% endblock %}
+{% block body %}
+<h1>Search: “{{ q }}”</h1>
+<p class="lede">{{ pcs|length }} PC{{ 's' if pcs|length != 1 }} and {{ mbs|length }} mailbox{{ 'es' if mbs|length != 1 }} match.</p>
+
+<section>
+  <h2>PCs</h2>
+  {% if pcs %}
+  <table class="tbl">
+    <thead><tr><th>PC</th><th>Status</th><th>Matching</th></tr></thead>
+    <tbody>
+    {% for v in pcs %}
+    <tr class="{{ v.d.status }}">
+      <td><a class="strong" href="{{ url_for('device_page', device_id=v.d.id) }}">{{ v.d.name }}</a>{% if v.d.note %}<span class="sub">{{ v.d.note }}</span>{% endif %}</td>
+      <td><span class="st {{ v.tag }}">{{ v.state_label }}</span><span class="sub">{{ v.d.last_seen|ago }}</span></td>
+      <td>{% if v.hits %}
+        {% set company = v.accounts|selectattr('email', 'in', v.hits)|list %}
+        {% if company %}<div class="pills">{% for a in company %}{{ ui.pill(a) }}{% endfor %}</div>{% endif %}
+        {% for p in v.personal_rows if p.email in v.hits %}<div class="dim small">{{ p.email }} <span class="sub" style="display:inline">(added by the user)</span></div>{% endfor %}
+      {% else %}<span class="dim">the PC's name, note or address</span>{% endif %}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="dim">No PC.</p>{% endif %}
+</section>
+
+<section>
+  <h2>Company mailboxes</h2>
+  {% if mbs %}
+  <table class="tbl">
+    <thead><tr><th>Mailbox</th><th>Server</th><th>PCs it is on · status on each</th></tr></thead>
+    <tbody>
+    {% for r in mbs %}
+    <tr>
+      <td><a class="strong" href="{{ url_for('mailbox_page', mailbox_id=r.m.id) }}">{{ r.m.email }}</a>{% if r.m.display_name %}<span class="sub">{{ r.m.display_name }}</span>{% endif %}</td>
+      <td class="dim">{% if r.m.auth == 'google' %}Google{% elif r.m.auth == 'microsoft' %}Microsoft{% else %}{{ r.m.imap_host }}{% endif %}</td>
+      <td>{{ ui.pc_states(r.states) }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="dim">No company mailbox.</p>{% endif %}
+</section>
+<p class="hint">Looking for something someone did with a mailbox? <a href="{{ url_for('users_page', q=q) }}">Search Users for “{{ q }}”</a> · <a href="{{ url_for('audit_page', q=q) }}">Search Activity</a></p>
+{% endblock %}

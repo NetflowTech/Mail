@@ -430,10 +430,17 @@ class Store:
 
     def events(self, device_id: str | None = None, email: str | None = None,
                since: float | None = None, until: float | None = None,
-               limit: int = 500) -> list[sqlite3.Row]:
+               limit: int = 500, q: str | None = None) -> list[sqlite3.Row]:
+        """*q*: text anywhere in the mailbox, the PC's name or what was done
+        (subject, sender, attachment name)."""
         sql = ("SELECT e.*, d.name AS device_name FROM events e "
                "JOIN devices d ON d.id = e.device_id WHERE 1=1")
         args: list = []
+        if q:
+            like = f"%{q}%"
+            sql += (" AND (e.email LIKE ? OR d.name LIKE ? OR e.detail LIKE ?"
+                    " OR e.kind LIKE ?)")
+            args += [like, like, like, like.replace(" ", "_")]
         if device_id:
             sql += " AND e.device_id=?"; args.append(device_id)
         if email:

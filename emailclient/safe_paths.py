@@ -66,3 +66,18 @@ def safe_app_file(src: str) -> str | None:
         if real == root or real.startswith(root + os.sep):
             return real
     return None
+
+
+def unique_path(folder: str, name: str) -> str:
+    """*folder*/*name*, or "name (2).ext", "name (3).ext"… if that is taken.
+    *name* is reduced to its last component so it can't leave *folder*."""
+    name = os.path.basename((name or "").replace("\\", "/")) or "attachment"
+    if name in (".", ".."):
+        name = "attachment"
+    stem, ext = os.path.splitext(name)
+    dest = os.path.join(folder, name)
+    n = 2
+    while os.path.exists(dest):
+        dest = os.path.join(folder, f"{stem} ({n}){ext}")
+        n += 1
+    return dest

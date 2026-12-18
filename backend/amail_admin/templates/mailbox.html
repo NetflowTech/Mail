@@ -3,7 +3,7 @@
 {% block body %}
 <p class="crumb"><a href="{{ url_for('mailboxes') }}">Mailboxes</a> /</p>
 <h1>{{ m.email }}</h1>
-<p class="lede">{% if m.display_name %}{{ m.display_name }}. {% endif %}{% if m.auth == 'google' %}Google sign-in.{% elif m.auth == 'microsoft' %}Microsoft sign-in.{% else %}{{ m.imap_host }}.{% endif %}</p>
+<p class="lede">{% if m.display_name %}{{ m.display_name }}. {% endif %}{% if m.auth == 'google' %}Google sign-in.{% elif m.auth == 'microsoft' %}Microsoft sign-in.{% else %}{{ m.imap_host }}.{% endif %} <a href="{{ url_for('users_page', mailbox=m.email|lower) }}">What users did with it</a></p>
 
 <section>
   <h2>PCs with this mailbox</h2>

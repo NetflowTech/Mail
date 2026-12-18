@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 
+from .fonts import css_stack
 from .pasted_html import strip_white_backgrounds
 
 # A paragraph the user left empty. Qt writes it as "<p ...><br /></p>".
@@ -91,8 +92,10 @@ _BODY_STYLE = re.compile(r"<body\s+style=\"([^\"]*)\"\s*>", re.IGNORECASE)
 
 # Office fonts are on every machine with Microsoft 365 and on none without.
 # Qt writes the family alone; a recipient without it would get their
-# client's fallback (Times, in some), so each gets the stack Outlook itself
-# uses: the closest look first, a universal font last.
+# client's fallback (Times, in some), so each gets a stack: the closest look
+# first, a universal font last. Aptos, Calibri and Segoe UI keep the stacks
+# Outlook itself uses; every other Windows/Office font takes its stack from
+# the catalog in fonts.py.
 _FONT_STACKS = {
     "aptos": "'Aptos','Calibri','Segoe UI','Helvetica Neue',Arial,sans-serif",
     "calibri": "'Calibri','Carlito','Segoe UI','Helvetica Neue',Arial,sans-serif",
@@ -103,7 +106,8 @@ _SINGLE_FAMILY = re.compile(r"font-family:\s*'([^',;]+)'\s*(?=;|\"|')",
 
 
 def _font_fallbacks(m: re.Match) -> str:
-    stack = _FONT_STACKS.get(m.group(1).strip().lower())
+    family = m.group(1).strip()
+    stack = _FONT_STACKS.get(family.lower()) or css_stack(family)
     return f"font-family:{stack}" if stack else m.group(0)
 
 

@@ -174,6 +174,10 @@ def main():
     # following the OS when it flips light/dark while the app is running.
     theme.install(app)
     message_list.apply_density()
+    # Office fonts this PC lacks are drawn in their closest lookalike — what a
+    # recipient without them sees — not in Qt's default font.
+    from .ui.font_picker import install_lookalikes
+    install_lookalikes()
     app.setWindowIcon(QIcon(str(LOGO_PATH)))  # window + Dock icon
     # Outlook-style background mode: closing the window hides it, the app
     # keeps syncing; only the tray menu's Quit really exits.

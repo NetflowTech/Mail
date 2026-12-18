@@ -21,12 +21,19 @@
 
 {% if v.d.status == 'approved' %}
 <section>
-  <h2>Mailboxes on this PC</h2>
-  {% if v.accounts %}
+  <h2>Mailboxes on this PC{% if v.accounts %} <span class="dim" style="font-weight:400">({{ v.accounts|length }})</span>{% endif %}</h2>
+  {% if v.accounts|length > 8 or mq %}
+  <form method="get" action="{{ url_for('device_page', device_id=v.d.id) }}" class="row-form" style="margin: 0 0 10px">
+    <label>Search this PC's mailboxes <input type="search" name="mq" value="{{ mq }}" placeholder="address or name"></label>
+    <button>Search</button>
+    {% if mq %}<a href="{{ url_for('device_page', device_id=v.d.id) }}" class="small">Clear</a>{% endif %}
+  </form>
+  {% endif %}
+  {% if on_pc %}
   <table class="tbl">
     <thead><tr><th>Mailbox</th><th>State</th><th></th></tr></thead>
     <tbody>
-    {% for a in v.accounts %}
+    {% for a in on_pc %}
     <tr>
       <td>{% if a.mailbox %}<a class="strong" href="{{ url_for('mailbox_page', mailbox_id=a.mailbox.id) }}">{{ a.email }}</a>{% else %}<b>{{ a.email }}</b>{% endif %}{% if a.mailbox and a.mailbox.display_name %}<span class="sub">{{ a.mailbox.display_name }}</span>{% endif %}</td>
       <td><span class="st {{ a.tone }}">{{ a.label }}</span>{% if a.hint and a.tone != 'ok' %}<span class="sub">{{ a.hint }}</span>{% endif %}</td>
@@ -40,6 +47,7 @@
     {% endfor %}
     </tbody>
   </table>
+  {% elif mq %}<p class="dim">No mailbox on this PC matches "{{ mq }}".</p>
   {% else %}<p class="dim">None yet.</p>{% endif %}
   {% if v.accounts|length > 1 %}
   <form method="post" action="{{ url_for('device_ungrant_all', device_id=v.d.id) }}" class="confirm">

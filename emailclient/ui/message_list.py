@@ -391,6 +391,8 @@ class MessageList(QListWidget):
         self._offset = 0
         self._has_more = False
         self._loading = False
+        self._last = None             # last row loaded: the next page starts after it
+        self._shown_ids: set[int] = set()
         self._accounts = {}
         self._group_colors: dict[int, str] = {}
         self._restore_id = None
@@ -604,6 +606,8 @@ class MessageList(QListWidget):
         self._accounts = accounts
         self._restore_id = current
         self._offset = 0
+        self._last = None
+        self._shown_ids = set()
         self._has_more = True
         self._loading = False
         self._load_next_page()
@@ -617,20 +621,25 @@ class MessageList(QListWidget):
                 break
         self._restore_view(saved)
 
-    def _query_messages(self, offset: int):
-        """One page of messages for the current folder/group view."""
+    def _query_messages(self, after=None):
+        """One page of messages for the current folder/group view, starting
+        right after the row *after* (None: the first page).
+
+        Paged by position ("rows 101-200") a mail arriving between two pages
+        pushed every row down one, so the next page began with a row already
+        shown and the same email appeared twice."""
         if isinstance(self.account_id, tuple) and self.account_id[0] == "group":
             ids = self.db.accounts_in_group(self.account_id[1])
             return self.db.list_messages(
                 account_ids=ids, folder=self.folder, order=self.order,
                 unread_only=self.unread_only, flagged_only=self.flagged_only,
                 date_from=self.date_from, date_to=self.date_to,
-                limit=self.page_size, offset=offset)
+                limit=self.page_size, after=after)
         return self.db.list_messages(
             account_id=self.account_id, folder=self.folder, order=self.order,
             unread_only=self.unread_only, flagged_only=self.flagged_only,
             date_from=self.date_from, date_to=self.date_to,
-            limit=self.page_size, offset=offset)
+            limit=self.page_size, after=after)
 
     def row_accent(self, acc) -> str:
         """Colour of a row's avatar circle and account chip.
@@ -671,13 +680,18 @@ class MessageList(QListWidget):
             return
         self._loading = True
         try:
-            messages = self._query_messages(self._offset)
+            messages = self._query_messages(self._last)
             # Keep _loading True through the addItem loop: appending rows moves
             # the scrollbar, which re-fires _on_scroll → _load_next_page. If the
             # guard is already cleared, that recurses without bound (RecursionError
             # on scroll). Clearing it only after the whole page is inserted makes
             # the reentrant _on_scroll return early.
             for m in messages:
+                # A row that changed place since its page loaded (read in
+                # "Unread first", say) can come round again: show it once.
+                if m.id in self._shown_ids:
+                    continue
+                self._shown_ids.add(m.id)
                 acc = self._accounts.get(m.account_id)
                 item = self._build_msg_item(m, acc, _msg_snippet(m))
                 self.addItem(item)
@@ -687,6 +701,8 @@ class MessageList(QListWidget):
                     self._select_quietly(item)
                     self._restore_id = None
             self._offset += len(messages)
+            if messages:
+                self._last = messages[-1]
             self._has_more = len(messages) == self.page_size
             self._emit_counts()
         finally:

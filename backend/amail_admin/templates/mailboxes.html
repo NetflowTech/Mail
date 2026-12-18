@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "_macros.html" as ui with context %}
 {% block title %}Mailboxes · AMail Admin{% endblock %}
 {% block body %}
 <h1>Mailboxes</h1>
@@ -24,7 +25,7 @@
   <tr>
     <td><a class="strong" href="{{ url_for('mailbox_page', mailbox_id=r.m.id) }}">{{ r.m.email }}</a>{% if r.m.display_name %}<span class="sub">{{ r.m.display_name }}</span>{% endif %}</td>
     <td class="dim">{% if r.m.auth == 'google' %}Google{% elif r.m.auth == 'microsoft' %}Microsoft{% else %}{{ r.m.imap_host }}{% endif %}</td>
-    <td>{% for x in r.states %}<div class="pcstate"><a href="{{ url_for('device_page', device_id=x.d.id) }}">{{ x.d.name }}</a> <span class="st {{ x.tone }}" title="{{ x.hint }}">{{ x.label }}</span></div>{% else %}<span class="dim">no PC</span>{% endfor %}</td>
+    <td>{{ ui.pc_states(r.states) }}</td>
   </tr>
   {% endfor %}
   </tbody>

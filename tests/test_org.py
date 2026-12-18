@@ -366,6 +366,8 @@ class _Fake:
     _handle_collect = _MW._handle_collect
     _queue_declined = _MW._queue_declined
     _account_kind = _MW._account_kind
+    _can_sign_in = _MW._can_sign_in
+    _confirm_take_overs = _MW._confirm_take_overs
     _org_sent = _MW._org_sent
 
     def __init__(self, db, allow_take_over=True):
@@ -397,8 +399,9 @@ class _Fake:
                 outer.msgs.append(m)
         self._bar = _Bar()
 
-    def _confirm_take_over(self, email):
-        self.asked.append(email)
+    def _confirm_take_over(self, emails):
+        self.asked.extend(emails)
+        self.take_over_dialogs = getattr(self, "take_over_dialogs", 0) + 1
         return self._allow
 
     def _confirm_handover(self, emails):
@@ -456,9 +459,19 @@ def test_reconcile_signs_in_updates_and_signs_out(storage, tmp_path, qtbot, monk
     assert w.db.list_accounts() == [] and not org.is_managed("sales@example.com")
 
 
-def test_personal_account_is_only_taken_over_with_the_users_ok(storage, tmp_path, qtbot):
+def _saved_passwords(monkeypatch, *emails):
+    """Accounts the user saved a working password for on this PC."""
+    from emailclient import credentials
+    real = credentials.get_password
+    monkeypatch.setattr(credentials, "get_password",
+                        lambda e: "theirs" if e in emails else real(e))
+
+
+def test_personal_account_is_only_taken_over_with_the_users_ok(storage, tmp_path, qtbot,
+                                                                 monkeypatch):
     from emailclient.db import Database
     from emailclient.models import Account
+    _saved_passwords(monkeypatch, "me@example.com")
     pub = joined_device(storage)
     w = _Fake(Database(tmp_path / "mail.db"), allow_take_over=False)
     w.db.add_account(Account(id=None, name="me", email="me@example.com",
@@ -475,6 +488,57 @@ def test_personal_account_is_only_taken_over_with_the_users_ok(storage, tmp_path
     w2._apply_org({"state": "approved", "managed": [_item(pub, "me@example.com")]})
     assert org.is_managed("me@example.com")
     assert w2.db.list_accounts()[0].imap_host == HOST
+
+
+def _personal(db, email):
+    from emailclient.models import Account
+    db.add_account(Account(id=None, name="me", email=email, provider="custom",
+                           imap_host="my.host", imap_port=993, smtp_host="my.host",
+                           smtp_port=465, color=""))
+
+
+def test_account_without_a_password_is_taken_over_without_asking(storage, tmp_path, qtbot):
+    # It can't sign in on this PC at all: nothing to lose, nobody to ask.
+    from emailclient.db import Database
+    pub = joined_device(storage)
+    w = _Fake(Database(tmp_path / "mail.db"), allow_take_over=False)
+    _personal(w.db, "nopw@example.com")
+    w._apply_org({"state": "approved", "managed": [_item(pub, "nopw@example.com")]})
+    assert w.asked == []
+    assert org.is_managed("nopw@example.com")
+    assert w.db.list_accounts()[0].imap_host == HOST
+    assert w.engine.started == ["nopw@example.com"]
+
+
+def test_many_take_overs_are_one_question(storage, tmp_path, qtbot, monkeypatch):
+    from emailclient.db import Database
+    emails = [f"u{i}@example.com" for i in range(5)]
+    _saved_passwords(monkeypatch, *emails[:3])
+    pub = joined_device(storage)
+    w = _Fake(Database(tmp_path / "mail.db"), allow_take_over=True)
+    for e in emails:
+        _personal(w.db, e)
+    w._apply_org({"state": "approved", "managed": [_item(pub, e) for e in emails]})
+    assert w.take_over_dialogs == 1 and w.asked == emails[:3]
+    assert all(org.is_managed(e) for e in emails)
+
+
+def test_a_no_lasts_until_the_admin_withdraws_the_mailbox(storage, tmp_path, qtbot,
+                                                           monkeypatch):
+    from emailclient.db import Database
+    _saved_passwords(monkeypatch, "me@example.com")
+    pub = joined_device(storage)
+    w = _Fake(Database(tmp_path / "mail.db"), allow_take_over=False)
+    _personal(w.db, "me@example.com")
+    w._apply_org({"state": "approved", "managed": [_item(pub, "me@example.com")]})
+    w._apply_org({"state": "approved", "managed": [_item(pub, "me@example.com")]})
+    assert w.asked == ["me@example.com"]                       # asked once
+    w._apply_org({"state": "approved", "managed": []})         # withdrawn
+    assert [a.email for a in w.db.list_accounts()] == ["me@example.com"]  # still theirs
+    w._allow = True
+    w._apply_org({"state": "approved", "managed": [_item(pub, "me@example.com")]})
+    assert w.asked == ["me@example.com", "me@example.com"]     # assigned again: asked again
+    assert org.is_managed("me@example.com")
 
 
 def test_reconcile_leaves_personal_accounts_alone(storage, tmp_path, qtbot):

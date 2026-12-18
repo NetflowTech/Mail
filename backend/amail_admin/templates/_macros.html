@@ -1,0 +1,48 @@
+{# Shared bits. Import with:  {% import "_macros.html" as ui with context %} #}
+
+{# One company mailbox on a PC: its status colour, a link to edit it. #}
+{% macro pill(a, hits=()) -%}
+{%- if a.mailbox -%}
+<a class="st {{ a.tone }}{{ ' hit' if a.email in hits }}" href="{{ url_for('mailbox_page', mailbox_id=a.mailbox.id) }}" title="{{ a.label }}: open to edit">{{ a.email }}</a>
+{%- else -%}
+<span class="st {{ a.tone }}" title="{{ a.label }}">{{ a.email }}</span>
+{%- endif -%}
+{%- endmacro %}
+
+{# A PC's mailboxes: listed when there are a few, folded behind a count when
+   there are more (opened when a search matched one of them). #}
+{% macro mailbox_list(accounts, hits=(), few=3) -%}
+{%- if not accounts -%}<span class="dim">none</span>
+{%- elif accounts|length <= few -%}
+<div class="pills">{% for a in accounts %}{{ pill(a, hits) }}{% endfor %}</div>
+{%- else -%}
+{%- set bad = accounts|selectattr('tone', 'equalto', 'bad')|list -%}
+<details class="fold"{{ ' open' if hits }}>
+  <summary>{{ accounts|length }} mailboxes{% if bad %} · <span class="bad-text">{{ bad|length }} not working</span>{% endif %}</summary>
+  <div class="pills">{% for a in accounts if a.tone == 'bad' %}{{ pill(a, hits) }}{% endfor %}{% for a in accounts if a.tone != 'bad' %}{{ pill(a, hits) }}{% endfor %}</div>
+</details>
+{%- endif -%}
+{%- endmacro %}
+
+{# The PCs one mailbox is on, with its status on each; folded when many. #}
+{% macro pc_states(states, few=3) -%}
+{%- macro row(x) %}<div class="pcstate"><a href="{{ url_for('device_page', device_id=x.d.id) }}">{{ x.d.name }}</a> <span class="st {{ x.tone }}" title="{{ x.hint }}">{{ x.label }}</span></div>{% endmacro -%}
+{%- if not states -%}<span class="dim">no PC</span>
+{%- elif states|length <= few -%}{% for x in states %}{{ row(x) }}{% endfor %}
+{%- else -%}
+{%- set bad = states|selectattr('tone', 'equalto', 'bad')|list -%}
+<details class="fold">
+  <summary>On {{ states|length }} PCs{% if bad %} · <span class="bad-text">{{ bad|length }} not working</span>{% endif %}</summary>
+  {% for x in bad %}{{ row(x) }}{% endfor %}{% for x in states if x.tone != 'bad' %}{{ row(x) }}{% endfor %}
+</details>
+{%- endif -%}
+{%- endmacro %}
+
+{# Auto-refresh switch for the Overview and PCs pages. #}
+{% macro live_switch() -%}
+<form method="post" action="{{ url_for('toggle_live') }}" class="live">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="back" value="{{ request.full_path }}">
+  <button class="link" title="Reload this page every minute, to watch PCs come online and mailboxes sign in">Auto-refresh: <b>{{ 'on' if live else 'off' }}</b></button>
+</form>
+{%- endmacro %}

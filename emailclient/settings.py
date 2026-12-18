@@ -187,6 +187,30 @@ class ComposeSettings:
     def font_family(self, v: str) -> None:
         self._qs.setValue("compose_font_family", (v or "").strip())
 
+    # The fonts last picked from the compose toolbar, newest first: the
+    # font picker lists them above the full catalog.
+    RECENT_FONTS_MAX = 8
+
+    @property
+    def recent_fonts(self) -> list[str]:
+        raw = self._qs.value("compose_recent_fonts") or []
+        if isinstance(raw, str):
+            raw = [raw]
+        out: list[str] = []
+        for v in raw:
+            v = " ".join(re.sub(r"[^\w .-]", "", str(v)).split())[:64]
+            if v and v.lower() not in (o.lower() for o in out):
+                out.append(v)
+        return out[:self.RECENT_FONTS_MAX]
+
+    def add_recent_font(self, family: str) -> None:
+        family = (family or "").strip()
+        if not family:
+            return
+        rest = [f for f in self.recent_fonts if f.lower() != family.lower()]
+        self._qs.setValue("compose_recent_fonts",
+                          [family] + rest[:self.RECENT_FONTS_MAX - 1])
+
     @property
     def font_size(self) -> int:
         try:

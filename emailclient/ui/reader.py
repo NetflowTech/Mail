@@ -272,6 +272,31 @@ def _size_human(n: int) -> str:
     return f"{n} B"
 
 
+def attachment_files(attachments_json: str | None) -> list[str]:
+    """Paths of the attachments the reader shows as chips (inline images
+    excluded), in chip order: what "Download all" saves."""
+    try:
+        items = json.loads(attachments_json or "[]")
+        assert isinstance(items, list)
+    except Exception:
+        return []
+    out: list[str] = []
+    for item in items:
+        try:
+            if item.get("inline", bool(item.get("cid"))):
+                continue
+            path = str(item["path"])
+        except (TypeError, KeyError, AttributeError):
+            continue
+        if path and path not in out:
+            out.append(path)
+    return out
+
+
+# href of the "Download all" chip; the page turns a click on it into a signal.
+SAVE_ALL_HREF = "amailsaveall:all"
+
+
 def _attachment_chips_html(attachments_json: str) -> str:
     """Render attachment chips for the reader header; '' if none/invalid."""
     try:
@@ -310,6 +335,14 @@ def _attachment_chips_html(attachments_json: str) -> str:
             f'<a href="{href}" style="display:inline-block;background:{theme.CONTENT_ACCENT_SOFT};'
             f'color:{theme.CONTENT_ACCENT};border-radius:8px;padding:3px 10px;margin:6px 6px 0 0;'
             f'text-decoration:none;font-size:12px">{label}</a>')
+    if len(chips) >= 2:
+        chips.append(
+            f'<a href="{SAVE_ALL_HREF}" title="Save every attachment into one folder" '
+            f'style="display:inline-block;background:transparent;'
+            f'color:{theme.CONTENT_ACCENT};border:1px solid {theme.CONTENT_ACCENT};'
+            f'border-radius:8px;padding:2px 10px;margin:6px 6px 0 0;'
+            f'text-decoration:none;font-size:12px;font-weight:600">'
+            f'&#11015;&#xFE0E; Download all ({len(chips)})</a>')
     return "<div>" + "".join(chips) + "</div>" if chips else ""
 
 
@@ -379,6 +412,7 @@ class _NewWindowSink(QWebEnginePage):
 class _MailPage(QWebEnginePage):
     link_activated = Signal(QUrl)   # any link the user clicked
     image_activated = Signal(int)   # a body image the user clicked (zoom index)
+    save_all_activated = Signal()   # the "Download all" attachments chip
     allowed_url: QUrl | None = None  # the page the Reader itself rendered
 
     def createWindow(self, _window_type):
@@ -387,6 +421,9 @@ class _MailPage(QWebEnginePage):
     def acceptNavigationRequest(self, url: QUrl, nav_type, is_main_frame):
         NT = QWebEnginePage.NavigationType
         if nav_type == NT.NavigationTypeLinkClicked:
+            if url.toString() == SAVE_ALL_HREF:
+                self.save_all_activated.emit()
+                return False
             if url.scheme() == "amailimg":
                 # href="amailimg:N" — N indexes the reader's image list.
                 try:
@@ -418,10 +455,12 @@ class _MailPage(QWebEnginePage):
 
 class Reader(QWebEngineView):
     attachment_clicked = Signal(str)   # local attachment path the user clicked
+    save_all_requested = Signal(list)  # every attachment path of the open mail
 
     def __init__(self):
         super().__init__()
         self._images: list[str] = []   # body image srcs, for click-to-zoom
+        self._attachment_files: list[str] = []
         page = _MailPage(self)
         # Kept on the page: Qt doesn't own the interceptor.
         page._blocker = _NetworkPathBlocker(page)
@@ -437,6 +476,10 @@ class Reader(QWebEngineView):
         # event-loop tick.
         page.link_activated.connect(self._on_link, Qt.ConnectionType.QueuedConnection)
         page.image_activated.connect(self._on_image, Qt.ConnectionType.QueuedConnection)
+        page.save_all_activated.connect(
+            lambda: self._attachment_files
+            and self.save_all_requested.emit(list(self._attachment_files)),
+            Qt.ConnectionType.QueuedConnection)
         self.setPage(page)
         # Emails are untrusted HTML: never run their scripts. Remote (http) image
         # loading is gated by the user's "Load remote images" setting (default
@@ -529,6 +572,7 @@ class Reader(QWebEngineView):
 
     def show_message(self, m: EmailMessage, accent: str = ""):
         self._apply_remote_images_setting()
+        self._attachment_files = attachment_files(m.attachments)
         header = message_header_html(m, accent)
         try:
             doc, self._images = build_message_document(m, header)
@@ -550,6 +594,7 @@ class ReaderPane(QWidget):
     delete_requested = Signal(object)
     spam_requested = Signal(object)
     attachment_clicked = Signal(str)
+    save_all_requested = Signal(list)
 
     def __init__(self):
         super().__init__()
@@ -557,6 +602,7 @@ class ReaderPane(QWidget):
         self._accent = ""
         self.webview = Reader()
         self.webview.attachment_clicked.connect(self.attachment_clicked)
+        self.webview.save_all_requested.connect(self.save_all_requested)
 
         self._bar = QWidget()
         self._bar.setObjectName("readerBar")
@@ -681,6 +727,7 @@ class MessageWindow(QWidget):
     delete_requested = Signal(object)
     spam_requested = Signal(object)
     attachment_clicked = Signal(str)
+    save_all_requested = Signal(list)
 
     def __init__(self, message: EmailMessage):
         super().__init__()
@@ -696,6 +743,7 @@ class MessageWindow(QWidget):
         self.pane.delete_requested.connect(self._forward_delete)
         self.pane.spam_requested.connect(self._forward_spam)
         self.pane.attachment_clicked.connect(self.attachment_clicked)
+        self.pane.save_all_requested.connect(self.save_all_requested)
         lay.addWidget(self.pane)
         self.pane.show_message(message)
         self._install_shortcuts()

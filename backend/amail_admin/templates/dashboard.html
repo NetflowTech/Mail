@@ -1,8 +1,23 @@
 {% extends "base.html" %}
+{% import "_macros.html" as ui with context %}
 {% block title %}Overview · AMail Admin{% endblock %}
 {% block body %}
 <h1>Overview</h1>
-<p class="lede">Which mailboxes are signed in on which PCs, right now. Open a PC to sign it in or out.</p>
+<div class="toolbar">
+  <p class="lede" style="margin:0">Which mailboxes are signed in on which PCs, right now. Open a PC to sign it in or out.</p>
+  {% if views %}{{ ui.live_switch() }}{% endif %}
+</div>
+{% if views %}
+{% set online = views|selectattr('state', 'equalto', 'online')|list|length %}
+{% set offline = views|selectattr('state', 'equalto', 'offline')|list|length %}
+<div class="stats">
+  <a class="stat" href="{{ url_for('pcs_page', show='online') }}"><b>{{ online }}</b> online</a>
+  <a class="stat" href="{{ url_for('pcs_page', show='offline') }}"><b>{{ offline }}</b> offline</a>
+  <a class="stat{{ ' bad' if troubled }}" href="{{ url_for('pcs_page', show='problem') }}"><b>{{ troubled }}</b> with a problem</a>
+  <a class="stat" href="{{ url_for('mailboxes') }}"><b>{{ total }}</b> mailbox{{ 'es' if total != 1 }}</a>
+  {% if pending %}<a class="stat warn" href="{{ url_for('pcs_page', show='pending') }}"><b>{{ pending }}</b> waiting for approval</a>{% endif %}
+</div>
+{% endif %}
 
 {% if setup.show %}
 <div class="attention">
@@ -116,7 +131,7 @@
     <tr class="{{ v.d.status }}">
       <td><a class="strong" href="{{ url_for('device_page', device_id=v.d.id) }}">{{ v.d.name }}</a>{% if v.d.note %}<span class="sub">{{ v.d.note }}</span>{% endif %}</td>
       <td><span class="st {{ v.tag }}">{{ v.state_label }}</span>{% if v.d.status != 'pending' %}<span class="sub">{{ v.d.last_seen|ago }}</span>{% endif %}</td>
-      <td>{% if v.accounts %}<b>{{ v.accounts|length }}</b> <span class="dim">{{ v.accounts[:4]|map(attribute='email')|join(', ') }}{% if v.accounts|length > 4 %}, +{{ v.accounts|length - 4 }} more{% endif %}</span>{% else %}<span class="dim">none</span>{% endif %}</td>
+      <td>{{ ui.mailbox_list(v.accounts) }}</td>
       <td>{% if bad %}<span class="st bad">{{ bad|length }} can't sign in</span>{% else %}<span class="dim">–</span>{% endif %}</td>
       <td class="dim small">{{ v.personal|join(', ') }}</td>
     </tr>

@@ -5,14 +5,18 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}AMail Admin{% endblock %}</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='panel.css') }}">
+{% if live %}<meta http-equiv="refresh" content="60">{% endif %}
 </head>
 <body>
 {% if user %}
 <div class="shell">
 <aside class="side">
   <a class="brand" href="{{ url_for('dashboard') }}">AMail <span>Admin</span></a>
+  <form method="get" action="{{ url_for('search_page') }}" class="find" role="search">
+    <input type="search" name="q" value="{{ request.args.get('q', '') if request.endpoint == 'search_page' }}" placeholder="Search PCs, mailboxes…" aria-label="Search PCs and mailboxes">
+  </form>
   <a class="nav {{ 'on' if request.endpoint == 'dashboard' }}" href="{{ url_for('dashboard') }}">Overview{% if pending %} <span class="count" title="{{ pending }} waiting for approval">{{ pending }}</span>{% endif %}</a>
-  <a class="nav {{ 'on' if request.endpoint in ('pcs_page', 'device_page') }}" href="{{ url_for('pcs_page') }}">PCs</a>
+  <a class="nav {{ 'on' if request.endpoint in ('pcs_page', 'device_page') }}" href="{{ url_for('pcs_page') }}">PCs{% if troubled %} <span class="count bad" title="{{ troubled }} PC(s) with a mailbox that isn't working">{{ troubled }}</span>{% endif %}</a>
   <a class="nav {{ 'on' if request.endpoint in ('mailboxes', 'mailbox_page', 'mailbox_oauth') }}" href="{{ url_for('mailboxes') }}">Mailboxes</a>
   <a class="nav {{ 'on' if request.endpoint == 'users_page' }}" href="{{ url_for('users_page') }}">Users</a>
   <a class="nav {{ 'on' if request.endpoint == 'admins_page' }}" href="{{ url_for('admins_page') }}">Admins</a>

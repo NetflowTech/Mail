@@ -578,6 +578,7 @@ def _on_two_pcs(env, c, tok, reports):
                                     "kind": "password", "version": v,
                                     "status": status, "error": error}])
         ids.append((did, ptok))
+    c.get("/settings")          # shows (and so clears) the "approved" notices
     return mid, ids
 
 
@@ -629,6 +630,98 @@ def test_pcs_page_links_each_mailbox_to_its_page(env):
     mid, (a, _) = _on_two_pcs(env, c, tok, [("running", ""), ("running", "")])
     assert f'href="/mailboxes/{mid}"' in c.get("/pcs").get_data(as_text=True)
     assert f'href="/mailboxes/{mid}"' in c.get(f"/devices/{a[0]}").get_data(as_text=True)
+
+
+# ----- panel: search, filters, folding -----
+
+def test_pcs_page_searches_filters_and_sorts(env):
+    c = lan(env["panel_app"])
+    tok, _ = login(c, env)
+    mid, (a, b) = _on_two_pcs(env, c, tok, [("error", "Sign-in failed"),
+                                            ("error", "Sign-in failed")])
+    env["store"].rename_device(a[0], "PC-A", "Reception desk")
+    page = c.get("/pcs?q=reception").get_data(as_text=True)
+    assert "PC-A" in page and "PC-B" not in page
+    page = c.get("/pcs?q=sales@").get_data(as_text=True)    # by a mailbox on it
+    assert "PC-A" in page and "PC-B" in page and 'class="st bad hit"' in page
+    assert "No PC matches" in c.get("/pcs?q=nothing-like-this").get_data(as_text=True)
+    page = c.get("/pcs?show=problem").get_data(as_text=True)
+    assert "PC-A" in page and "With a problem <b>2</b>" in page
+    assert "PC-A" not in c.get("/pcs?show=pending").get_data(as_text=True)
+    for sort in ("seen", "mailboxes", "problems", "bogus"):
+        assert c.get(f"/pcs?sort={sort}").status_code == 200
+    # The sidebar counts the same PCs.
+    assert 'class="count bad"' in c.get("/").get_data(as_text=True)
+
+
+def test_many_mailboxes_on_a_pc_fold_behind_a_count(env):
+    c = lan(env["panel_app"])
+    tok, _ = login(c, env)
+    _, did, _, pub = enroll(env["dev"])
+    c.post(f"/devices/{did}/approve", data={"csrf": tok, "check_code": crypto.check_code(pub)})
+    for i in range(5):
+        c.post(f"/devices/{did}/grant", data={"csrf": tok, "mailbox_id": add_mailbox(
+            env, f"box{i}@example.com")})
+    page = c.get("/pcs").get_data(as_text=True)
+    assert '<details class="fold">' in page and "5 mailboxes" in page
+    page = c.get(f"/devices/{did}?mq=box3").get_data(as_text=True)
+    assert "box3@example.com" in page and "box1@example.com" not in page.split("Add mailboxes")[0]
+
+
+def test_search_box_finds_pcs_and_mailboxes(env):
+    c = lan(env["panel_app"])
+    tok, _ = login(c, env)
+    mid, (a, b) = _on_two_pcs(env, c, tok, [("running", ""), ("running", "")])
+    page = c.get("/search?q=sales").get_data(as_text=True)
+    assert "PC-A" in page and "PC-B" in page and f"/mailboxes/{mid}" in page
+    # One hit opens it straight away.
+    r = c.get("/search?q=PC-A")
+    assert r.status_code == 302 and r.headers["Location"].endswith(f"/devices/{a[0]}")
+    assert c.get("/search?q=").status_code == 302
+    assert "No PC." in c.get("/search?q=zzz").get_data(as_text=True)
+
+
+def test_users_page_groups_by_pc_and_searches(env):
+    c = lan(env["panel_app"])
+    tok, _ = login(c, env)
+    mid, (a, b) = _on_two_pcs(env, c, tok, [("running", ""), ("running", "")])
+    now = time.time()
+    env["store"].add_events(a[0], [(now - 60, "sales@example.com", "opened",
+                                    json.dumps({"subject": "Invoice 42"}))])
+    env["store"].add_events(b[0], [(now - 30, "sales@example.com", "sent",
+                                    json.dumps({"subject": "Lunch"}))])
+    page = c.get("/users").get_data(as_text=True)
+    assert page.count('<details class="group"') == 2
+    page = c.get("/users?q=invoice").get_data(as_text=True)
+    assert "Invoice 42" in page and "Lunch" not in page
+    page = c.get("/users?view=list").get_data(as_text=True)
+    assert "<details class=\"group\"" not in page and "Lunch" in page
+
+
+def test_activity_page_searches_and_filters_by_who(env):
+    c = lan(env["panel_app"])
+    login(c, env)
+    env["store"].audit("admin:admin", "mailbox_added", "hr@example.com")
+    env["store"].audit("panel", "login_failed", "user=root ip=1.2.3.4")
+    page = c.get("/audit?q=hr@").get_data(as_text=True)
+    assert "hr@example.com" in page and "user=root" not in page
+    page = c.get("/audit?who=panel").get_data(as_text=True)
+    assert "user=root" in page and "hr@example.com" not in page
+
+
+def test_auto_refresh_switch(env):
+    c = lan(env["panel_app"])
+    tok, _ = login(c, env)
+    assert 'http-equiv="refresh"' not in c.get("/").get_data(as_text=True)
+    r = c.post("/live", data={"csrf": tok, "back": "/pcs?show=online"})
+    assert r.headers["Location"].endswith("/pcs?show=online")
+    assert 'http-equiv="refresh"' in c.get("/pcs").get_data(as_text=True)
+    # Never on pages with forms you type into.
+    assert 'http-equiv="refresh"' not in c.get("/mailboxes").get_data(as_text=True)
+    # Only back to a page of the panel.
+    r = c.post("/live", data={"csrf": tok, "back": "//evil.example.com/"})
+    assert r.headers["Location"].endswith("/")
+    assert "evil" not in r.headers["Location"]
 
 
 def test_saved_password_is_never_tested_against_a_new_server(env):

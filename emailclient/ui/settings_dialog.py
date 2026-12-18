@@ -441,13 +441,9 @@ class SettingsDialog(QDialog):
         lay.addWidget(self._heading("✎ Default font"))
         font_row = QHBoxLayout()
         font_row.addWidget(QLabel("Emails and signature:"))
-        from .compose import _FONTS, _SIZES
-        self.mail_font_combo = QComboBox()
-        self.mail_font_combo.addItems(_FONTS)
-        cur_family = self._compose_settings.font_family
-        if self.mail_font_combo.findText(cur_family) < 0:
-            self.mail_font_combo.addItem(cur_family)
-        self.mail_font_combo.setCurrentText(cur_family)
+        from .compose import _SIZES
+        from .font_picker import FontPicker
+        self.mail_font_combo = FontPicker(self._compose_settings.font_family)
         font_row.addWidget(self.mail_font_combo, 1)
         self.mail_size_combo = QComboBox()
         self.mail_size_combo.addItems(_SIZES)

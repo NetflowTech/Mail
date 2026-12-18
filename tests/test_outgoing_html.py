@@ -141,11 +141,11 @@ class TestClientQuirks:
         assert "color:#1f2125" in out
 
     def test_body_font_moves_onto_a_div(self):
-        html = ('<html><head></head><body style=" font-family:\'Georgia\'; '
+        html = ('<html><head></head><body style=" font-family:\'Exo 2\'; '
                 'font-size:13px; font-weight:400; font-style:normal;">\n'
                 f'{_QT_P}hi</p></body></html>')
         out = email_ready_html(html)
-        assert ('<body><div style=" font-family:\'Georgia\'; font-size:13px; '
+        assert ('<body><div style=" font-family:\'Exo 2\'; font-size:13px; '
                 'font-weight:400; font-style:normal;">') in out
         assert out.endswith("hi</p></div></body></html>")
 
@@ -166,7 +166,22 @@ class TestOfficeFonts:
         out = email_ready_html('<span style=" font-family:\'calibri\';">x</span>')
         assert "'Calibri','Carlito'" in out
 
-    def test_other_fonts_and_lists_untouched(self):
-        html = ('<span style=" font-family:\'Georgia\';">a</span>'
+    def test_unknown_fonts_and_lists_untouched(self):
+        html = ('<span style=" font-family:\'Exo 2\';">a</span>'
                 '<span style=" font-family:\'Aptos\',\'sans-serif\';">b</span>')
+        assert email_ready_html(html) == html
+
+    def test_every_office_font_gets_a_stack(self):
+        out = email_ready_html('<span style=" font-family:\'Century Gothic\';">x</span>')
+        assert "font-family:'Century Gothic','Avenir Next','Futura'," in out
+        assert out.rstrip().endswith("sans-serif;\">x</span>")
+        out = email_ready_html('<span style=" font-family:\'Garamond\';">x</span>')
+        assert "font-family:'Garamond','Palatino Linotype'," in out and ",serif;" in out
+        out = email_ready_html('<span style=" font-family:\'Consolas\';">x</span>')
+        assert ",monospace;" in out
+        out = email_ready_html('<span style=" font-family:\'Simplified Arabic\';">x</span>')
+        assert "'Simplified Arabic','Sakkal Majalla'" in out
+
+    def test_symbol_fonts_left_alone(self):
+        html = '<span style=" font-family:\'Wingdings\';">J</span>'
         assert email_ready_html(html) == html

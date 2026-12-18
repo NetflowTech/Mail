@@ -3,14 +3,24 @@
 {% block body %}
 <h1>Activity</h1>
 <p class="lede">Everything that happened on this server, newest first. Kept for about a year.</p>
+<form method="get" class="row-form" style="margin: 0 0 16px">
+  <label>Search <input type="search" name="q" value="{{ q }}" placeholder="mailbox, PC, what was done"></label>
+  <label>Who
+    <select name="who"><option value="">Anyone</option>
+    {% for actor, label in actors %}<option value="{{ actor }}" {{ 'selected' if actor == who }}>{{ label }}</option>{% endfor %}
+    </select></label>
+  <button>Show</button>
+  {% if q or who %}<a href="{{ url_for('audit_page') }}" class="small">Clear</a>{% endif %}
+</form>
 <table class="tbl">
   <thead><tr><th>When</th><th>Who</th><th>What</th><th>Details</th></tr></thead>
   <tbody>
   {% for r in rows %}
-  <tr><td class="dim nowrap">{{ r.at|ago }}</td><td>{{ r.who }}</td><td>{{ r.what }}</td><td class="dim">{{ r.detail }}</td></tr>
+  <tr><td class="dim nowrap" title="{{ r.at|when }}">{{ r.at|ago }}</td><td>{{ r.who }}</td><td>{{ r.what }}</td><td class="dim">{{ r.detail }}</td></tr>
   {% else %}
-  <tr><td colspan="4" class="dim">Nothing yet.</td></tr>
+  <tr><td colspan="4" class="dim">{{ 'Nothing matches.' if q or who else 'Nothing yet.' }}</td></tr>
   {% endfor %}
   </tbody>
 </table>
+{% if total > rows|length %}<p class="hint">Showing the latest {{ rows|length }} of {{ total }}. Search to narrow it down.</p>{% endif %}
 {% endblock %}

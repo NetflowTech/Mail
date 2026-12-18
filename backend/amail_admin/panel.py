@@ -57,6 +57,8 @@ SESSION_IDLE = 30 * 60
 SESSION_MAX = 8 * 3600
 PRE_AUTH_MAX = 5 * 60          # password accepted, code not yet entered
 PUBLIC_ENDPOINTS = {"login", "login_code", "static", "certificate"}
+LIVE_PAGES = {"dashboard", "pcs_page"}   # auto-refresh, when switched on
+LIVE_SECONDS = 60
 PAGE = 100                     # mailboxes per page
 GRID_MAX = 12                  # more mailboxes than this: the overview lists PCs
 PICK_MAX = 200                 # mailboxes offered at once on a PC's page
@@ -606,7 +608,20 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
                               "make a new enrollment code in Settings.")
         return {"csrf": session["csrf"], "user": user, "alerts": alerts,
                 "pending": store.pending_count() if user else 0,
+                "troubled": troubled_pcs() if user else 0,
+                "live": bool(session.get("live")) and request.endpoint in LIVE_PAGES,
                 "build": build if user else None}
+
+    def troubled_pcs() -> int:
+        """Approved PCs with a company mailbox that isn't working: the same
+        count as the PCs page's "With a problem". Worked out once per page."""
+        cached = getattr(request, "_troubled", None)
+        if cached is None:
+            cached = sum(1 for d in store.devices() if d["status"] == "approved"
+                         and any(a["tone"] == "bad"
+                                 for a in device_view(d)["accounts"]))
+            request._troubled = cached
+        return cached
 
     def actor() -> str:
         return f"admin:{request.admin or '?'}"
@@ -901,10 +916,87 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
                                mailboxes=store.mailboxes() if total <= GRID_MAX else [],
                                grid=total <= GRID_MAX, total=total, q=q, found=found)
 
+    def pc_matches(v, ql: str) -> set[str] | None:
+        """None when the PC doesn't match the search; otherwise the mailbox
+        addresses on it that do (empty: the PC itself matched)."""
+        d = v["d"]
+        hits = {a["email"] for a in v["accounts"] if ql in a["email"]
+                or (a["mailbox"] is not None
+                    and ql in (a["mailbox"]["display_name"] or "").lower())}
+        hits |= {p["email"] for p in v["personal_rows"] if ql in p["email"]}
+        if hits:
+            return hits
+        own = " ".join(str(d[k] or "") for k in
+                       ("name", "note", "last_ip", "os", "app_version")).lower()
+        return set() if ql in own else None
+
+    def pc_listing(views, q: str, show: str, sort: str):
+        for v in views:
+            v["problems"] = sum(1 for a in v["accounts"] if a["tone"] == "bad")
+            v["hits"] = set()
+        counts = {"all": len(views),
+                  "problem": sum(1 for v in views if v["problems"]),
+                  **{k: sum(1 for v in views if v["state"] == k)
+                     for k in ("online", "offline", "pending", "revoked")}}
+        if q:
+            ql, kept = q.lower(), []
+            for v in views:
+                hits = pc_matches(v, ql)
+                if hits is not None:
+                    v["hits"] = hits
+                    kept.append(v)
+            views = kept
+        if show == "problem":
+            views = [v for v in views if v["problems"]]
+        elif show:
+            views = [v for v in views if v["state"] == show]
+        key = {"seen": lambda v: -(v["d"]["last_seen"] or 0),
+               "mailboxes": lambda v: -len(v["accounts"]),
+               "problems": lambda v: (-v["problems"], v["d"]["name"].lower())}.get(sort)
+        if key:
+            views = sorted(views, key=key)
+        return views, counts
+
+    PC_SHOWS = ("online", "offline", "pending", "revoked", "problem")
+
     @app.get("/pcs")
     def pcs_page():
-        return render_template("pcs.html",
-                               views=[device_view(d) for d in store.devices()])
+        q = (request.args.get("q") or "").strip()[:80]
+        show = request.args.get("show") or ""
+        show = show if show in PC_SHOWS else ""
+        sort = request.args.get("sort") or ""
+        sort = sort if sort in ("seen", "mailboxes", "problems") else ""
+        views, counts = pc_listing([device_view(d) for d in store.devices()],
+                                   q, show, sort)
+        return render_template("pcs.html", views=views, counts=counts, q=q,
+                               show=show, sort=sort)
+
+    @app.get("/search")
+    def search_page():
+        """One box for everything: PCs, company mailboxes, accounts users
+        added. A single hit opens straight away."""
+        q = (request.args.get("q") or "").strip()[:80]
+        if not q:
+            return redirect(url_for("dashboard"))
+        pcs, _ = pc_listing([device_view(d) for d in store.devices()], q, "", "")
+        states = states_by_mailbox()
+        mbs = [{"m": m, "states": states.get(m["id"], [])}
+               for m in store.mailboxes(q, 100)]
+        if len(pcs) + len(mbs) == 1:
+            if pcs:
+                return redirect(url_for("device_page", device_id=pcs[0]["d"]["id"]))
+            return redirect(url_for("mailbox_page", mailbox_id=mbs[0]["m"]["id"]))
+        return render_template("search.html", q=q, pcs=pcs, mbs=mbs)
+
+    @app.post("/live")
+    def toggle_live():
+        """Auto-refresh of the Overview and PCs pages, on or off."""
+        session["live"] = not session.get("live")
+        back = request.form.get("back") or ""
+        # Only a page of this panel.
+        if not back.startswith("/") or back.startswith("//"):
+            back = url_for("dashboard")
+        return redirect(back)
 
     @app.get("/devices/<device_id>")
     def device_page(device_id):
@@ -920,9 +1012,17 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
         recent = [{"at": e["at"], "email": e["email"],
                    "text": event_text(e["kind"], e["detail"])}
                   for e in store.events(device_id=device_id, limit=15)]
+        # Searching the mailboxes already on this PC.
+        mq = (request.args.get("mq") or "").strip()[:80]
+        on_pc = view["accounts"]
+        if mq:
+            ml = mq.lower()
+            on_pc = [a for a in on_pc if ml in a["email"] or (
+                a["mailbox"] is not None
+                and ml in (a["mailbox"]["display_name"] or "").lower())]
         return render_template("device.html", v=view, available=available,
                                available_total=available_total, q=q,
-                               others=others, recent=recent)
+                               others=others, recent=recent, mq=mq, on_pc=on_pc)
 
     @app.get("/users")
     def users_page():
@@ -936,11 +1036,22 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
                 since, until = start.timestamp(), (start + timedelta(days=1)).timestamp()
             except ValueError:
                 day = ""
+        q = (request.args.get("q") or "").strip()[:80]
+        view = "list" if request.args.get("view") == "list" else "pc"
         rows = [{"at": e["at"], "pc": e["device_name"], "pc_id": e["device_id"],
                  "email": e["email"], "text": event_text(e["kind"], e["detail"])}
                 for e in store.events(device_id or None, email or None,
-                                      since, until, limit=500)]
-        return render_template("users.html", rows=rows, devices=store.devices(),
+                                      since, until, limit=500, q=q or None)]
+        # Grouped by PC (most recently active first), each one collapsible.
+        groups: dict[str, dict] = {}
+        for r in rows:
+            g = groups.setdefault(r["pc_id"], {"pc": r["pc"], "pc_id": r["pc_id"],
+                                               "rows": [], "mailboxes": set()})
+            g["rows"].append(r)
+            if r["email"]:
+                g["mailboxes"].add(r["email"])
+        return render_template("users.html", rows=rows, groups=list(groups.values()),
+                               view=view, q=q, devices=store.devices(),
                                mailboxes=store.mailboxes(), pc=device_id,
                                mailbox=email, day=day, days=cfg.event_days)
 
@@ -1713,9 +1824,19 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
 
     @app.get("/audit")
     def audit_page():
-        rows = [{"at": r["at"], "who": who_label(r["actor"]),
+        q = (request.args.get("q") or "").strip()[:80].lower()
+        who = (request.args.get("who") or "").strip()[:80]
+        rows = [{"at": r["at"], "actor": r["actor"], "who": who_label(r["actor"]),
                  "what": action_label(r["action"]), "detail": r["detail"]}
-                for r in store.audit_log()]
-        return render_template("audit.html", rows=rows)
+                for r in store.audit_log(5000)]
+        actors = sorted({(r["actor"], r["who"]) for r in rows}, key=lambda a: a[1].lower())
+        if who:
+            rows = [r for r in rows if r["actor"] == who]
+        if q:
+            rows = [r for r in rows if q in r["who"].lower() or q in r["what"].lower()
+                    or q in (r["detail"] or "").lower()]
+        total = len(rows)
+        return render_template("audit.html", rows=rows[:500], total=total, q=q,
+                               who=who, actors=actors)
 
     return app

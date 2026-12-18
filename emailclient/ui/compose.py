@@ -25,7 +25,7 @@ from PySide6.QtGui import (QColor, QDesktopServices, QFont, QGuiApplication,
                            QTextCursor, QTextDocument, QTextImageFormat,
                            QTextLength, QTextListFormat, QTextTableFormat)
 from PySide6.QtWidgets import (QColorDialog, QComboBox, QDialog,
-                               QDialogButtonBox, QFileDialog, QFontComboBox,
+                               QDialogButtonBox, QFileDialog,
                                QFrame,
                                QFormLayout, QHBoxLayout, QInputDialog, QLabel,
                                QLineEdit, QMenu, QMessageBox, QPushButton,
@@ -42,6 +42,7 @@ from ..outgoing_html import email_ready_html
 from ..smtp_sender import parse_rcpts
 from . import editor_icons, format_painter, table_tools, theme
 from .attachment_chips import AttachmentArea
+from .font_picker import FontPicker
 from .recipient_edit import RecipientDropButton, RecipientEdit
 
 # Most providers cap a message at ~25 MB. Enforce it here so the user gets a
@@ -458,12 +459,6 @@ _TITLES = {"new": "New Message", "reply": "Reply",
            "reply_all": "Reply", "forward": "Forward"}
 
 _SIZES = ["10", "11", "12", "13", "14", "16", "18", "24", "32"]
-# Email-safe families every mail client renders correctly, plus the two
-# Office fonts (Aptos, Calibri) — Outlook's own defaults, present wherever
-# Microsoft 365 is; outgoing_html gives them fallbacks for everyone else.
-_FONTS = ["Aptos", "Calibri", "Arial", "Helvetica", "Georgia",
-          "Times New Roman", "Verdana", "Tahoma", "Trebuchet MS",
-          "Courier New", "Palatino", "Comic Sans MS"]
 
 _IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp")
 _MAX_INLINE_WIDTH = 640
@@ -1603,13 +1598,12 @@ class ComposeDialog(QDialog):
         lay.setContentsMargins(6, 4, 6, 4)
         lay.setSpacing(3)
 
-        # Plain QComboBox with email-safe fonts: QFontComboBox's popup is
-        # unreliable under Fusion+QSS on macOS (user could not open it).
-        self.font_box = QComboBox()
-        self.font_box.addItems(_FONTS)
-        self.font_box.setMaximumWidth(150)
-        self.font_box.setToolTip("Font family")
-        self.font_box.textActivated.connect(self._set_font_family)
+        # Every Windows/Office font, searchable (see font_picker: not a
+        # QFontComboBox, whose popup would not open on macOS).
+        self.font_box = FontPicker(ComposeSettings().font_family,
+                                   remember_recent=True)
+        self.font_box.setFixedWidth(170)
+        self.font_box.fontChosen.connect(self._set_font_family)
         lay.addWidget(self.font_box)
 
         self.size_box = QComboBox()
@@ -1880,10 +1874,7 @@ class ComposeDialog(QDialog):
         # blocked so syncing never re-applies the format).
         families = fmt.fontFamilies()
         family = (families[0] if families else "") or self.body_edit.font().family()
-        self.font_box.blockSignals(True)
-        idx = self.font_box.findText(family, Qt.MatchFlag.MatchFixedString)
-        self.font_box.setCurrentIndex(idx if idx >= 0 else 0)
-        self.font_box.blockSignals(False)
+        self.font_box.setCurrentText(family)
         # Same for the size box, so the painter's result (and any pasted
         # text) reads back correctly instead of showing the default 13.
         size = fmt.fontPointSize() or self.body_edit.font().pointSizeF()
@@ -2074,6 +2065,7 @@ class ComposeDialog(QDialog):
         dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         reader = Reader()
         reader.attachment_clicked.connect(self._save_quoted_attachment)
+        reader.save_all_requested.connect(self._save_all_quoted_attachments)
         lay = QVBoxLayout(dlg)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(reader)
@@ -2191,6 +2183,15 @@ class ComposeDialog(QDialog):
             mw = mw.parent()
         if mw is not None:
             mw._open_attachment(path)
+
+    def _save_all_quoted_attachments(self, paths: list):
+        """"Download all" in the original-message viewer: the main window's
+        save-all flow, which only copies files from the app's own folders."""
+        mw = self.parent()
+        while mw is not None and not hasattr(mw, "_save_all_attachments"):
+            mw = mw.parent()
+        if mw is not None:
+            mw._save_all_attachments(paths)
 
     def _attach_forwarded_files(self, original: EmailMessage):
         """Carry the original message's real attachments into the forward so they

@@ -102,6 +102,12 @@ CREATE TABLE IF NOT EXISTS groups (
 """
 
 
+
+def _key_value(m, attr: str):
+    """A sort-key value of a row as the database holds it (bools as 0/1)."""
+    v = getattr(m, attr)
+    return int(v) if isinstance(v, bool) else v
+
 class Database:
     def __init__(self, path: Path):
         # check_same_thread=False: self._lock serializes access from worker threads
@@ -597,12 +603,38 @@ class Database:
         d["flag_done"] = bool(d.get("flag_done", 0))
         return EmailMessage(**d)
 
-    _ORDER_SQL = {
-        "newest": "date DESC",
-        "oldest": "date ASC",
-        "unread": "is_read ASC, date DESC",
-        "sender": "sender COLLATE NOCASE ASC, date DESC",
+    # Sort keys per order: (column expression, descending?, attribute of the
+    # row). Pinned rows always float to the very top, and the row id breaks
+    # ties last, so the order is total — the same rows never trade places
+    # between two page queries.
+    _ORDER_KEYS = {
+        "newest": [("date", True, "date")],
+        "oldest": [("date", False, "date")],
+        "unread": [("is_read", False, "is_read"), ("date", True, "date")],
+        "sender": [("sender COLLATE NOCASE", False, "sender"), ("date", True, "date")],
     }
+
+    @classmethod
+    def _order_keys(cls, order: str) -> list[tuple[str, bool, str]]:
+        keys = cls._ORDER_KEYS.get(order, cls._ORDER_KEYS["newest"])
+        last_desc = keys[-1][1]
+        return [("pinned", True, "pinned"), *keys, ("id", last_desc, "id")]
+
+    @staticmethod
+    def _after_sql(keys, row) -> tuple[str, list]:
+        """WHERE clause for "sorts after *row*" under *keys* (keyset paging):
+        k1 beyond, or k1 equal and k2 beyond, or ..."""
+        ors, params = [], []
+        for i, (expr, desc, attr) in enumerate(keys):
+            parts, ps = [], []
+            for e, _d, a in keys[:i]:
+                parts.append(f"{e} = ?")
+                ps.append(_key_value(row, a))
+            parts.append(f"{expr} {'<' if desc else '>'} ?")
+            ps.append(_key_value(row, attr))
+            ors.append("(" + " AND ".join(parts) + ")")
+            params.extend(ps)
+        return "(" + " OR ".join(ors) + ")", params
 
     def list_messages(self, account_id: int | None = None,
                       folder: str = "INBOX", limit: int = 500,
@@ -612,9 +644,14 @@ class Database:
                       date_from: str | None = None,
                       date_to: str | None = None,
                       offset: int = 0,
-                      flagged_only: bool = False) -> list[EmailMessage]:
-        # Pinned rows always float to the very top, regardless of the sort order.
-        order_by = "pinned DESC, " + self._ORDER_SQL.get(order, self._ORDER_SQL["newest"])
+                      flagged_only: bool = False,
+                      after: EmailMessage | None = None) -> list[EmailMessage]:
+        """One page of a folder view. *after*: the last row of the previous
+        page — the page then starts right after it, wherever it now sits, so
+        mail arriving (or changing place) while the user scrolls never makes
+        a row show twice. *offset* is the older, positional way."""
+        keys = self._order_keys(order)
+        order_by = ", ".join(f"{e} {'DESC' if d else 'ASC'}" for e, d, _a in keys)
         sql = "SELECT * FROM messages WHERE folder=?"
         params: list = [folder]
         if account_id is not None:
@@ -640,6 +677,11 @@ class Database:
         if date_to is not None:
             sql += " AND date <= ?"
             params.append(date_to + "T23:59:59+00:00")
+        if after is not None:
+            cond, ps = self._after_sql(keys, after)
+            sql += f" AND {cond}"
+            params.extend(ps)
+            offset = 0
         sql += f" ORDER BY {order_by} LIMIT ? OFFSET ?"
         params.append(limit)
         params.append(offset)

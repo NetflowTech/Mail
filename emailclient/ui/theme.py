@@ -1025,6 +1025,18 @@ QWidget#editorBar {{
     background: {GOLD_SOFT};
     border-color: {GOLD};
 }}
+QPushButton#fontPicker, #editorBar QPushButton#fontPicker {{
+    text-align: left;
+    padding: 4px 9px;
+    min-height: 18px;
+}}
+QPushButton#fontPicker:focus {{ border-color: {GOLD}; }}
+QFrame#fontPopup {{
+    background: {BG};
+    border: 1px solid {BORDER};
+}}
+QListWidget#fontList {{ background: {BG}; border: none; }}
+QLabel#fontCount {{ color: {TEXT_FAINT}; }}
 
 QWidget#readerBar {{
     background: {PANEL};
