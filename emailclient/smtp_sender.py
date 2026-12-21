@@ -10,7 +10,7 @@ import logging
 import mimetypes
 import smtplib
 from email.message import EmailMessage
-from email.utils import format_datetime, make_msgid
+from email.utils import format_datetime, formataddr, make_msgid
 from datetime import datetime, timezone
 from os.path import basename
 
@@ -32,6 +32,21 @@ def parse_rcpts(*fields: str) -> list[str]:
     return result
 
 
+def from_header(name: str, email: str) -> str:
+    """The From line for an account: one address the server can parse.
+
+    A name typed as-is next to the address breaks when it holds an @ or a
+    comma: "a@x.com <a@x.com>" reads as two senders, and hosts that check
+    From against the login refuse it as spoofed (550). formataddr quotes the
+    name when it needs it, and a name that is blank or just the address
+    again is left out.
+    """
+    name = (name or "").strip()
+    if not name or name.lower() == (email or "").strip().lower():
+        return email
+    return formataddr((name, email))
+
+
 def build_mime(account, to_addrs: str, cc: str, subject: str,
                body_text: str, attachments: list[str],
                body_html: str = "",
@@ -50,7 +65,7 @@ def build_mime(account, to_addrs: str, cc: str, subject: str,
     Missing attachment / inline-image files are skipped with a log.warning.
     """
     msg = EmailMessage()
-    msg["From"] = f"{account.name} <{account.email}>"
+    msg["From"] = from_header(account.name, account.email)
     msg["To"] = to_addrs
     if cc:
         msg["Cc"] = cc

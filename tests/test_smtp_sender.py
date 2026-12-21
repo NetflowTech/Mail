@@ -158,3 +158,36 @@ class TestBuildMime:
         acct = _account()
         msg = build_mime(acct, "bob@example.com", "", "", "body", [])
         assert msg["Subject"] == ""
+
+
+# ---------------------------------------------------------------------------
+# From header: one address a strict server can parse
+# ---------------------------------------------------------------------------
+
+class TestFromHeader:
+    def _from_line(self, name):
+        from email import message_from_bytes
+        from email.utils import getaddresses
+        acc = _account()
+        acc.name = name
+        raw = build_mime(acc, "bob@example.com", "", "s", "b", []).as_bytes()
+        line = message_from_bytes(raw)["From"]
+        return line, getaddresses([line])
+
+    def test_name_same_as_email_is_one_address(self):
+        line, addrs = self._from_line("alice@example.com")
+        assert line == "alice@example.com"
+        assert addrs == [("", "alice@example.com")]
+
+    def test_name_with_at_or_comma_is_quoted(self):
+        for name in ("someone@else.com", "Doe, Jane"):
+            _, addrs = self._from_line(name)
+            assert addrs == [(name, "alice@example.com")]
+
+    def test_plain_name_kept(self):
+        line, _ = self._from_line("Alice Test")
+        assert line == "Alice Test <alice@example.com>"
+
+    def test_blank_name_is_bare_address(self):
+        line, _ = self._from_line("  ")
+        assert line == "alice@example.com"
