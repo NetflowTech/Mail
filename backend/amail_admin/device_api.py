@@ -54,8 +54,36 @@ TOKEN_RETRY_AFTER = 10 * 60         # ...and again if the fresh one wasn't taken
 REVOKED_EVENT_GRACE = 86400         # events for a mailbox signed out this recently still count
 
 
+# Any domain the PC holds a mailbox on, international ones (münchen.de)
+# included: just one "@", no spaces, nothing that ends an address.
+_EMAIL = re.compile(r"""^[^@\s<>"',;]{1,64}@[^@\s<>"',;()\[\]]{1,253}$""")
+_BAD_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]")
+
+
 def _clip(v, n: int) -> str:
-    return str(v or "")[:n]
+    """A PC's value as short, printable text. Only strings and numbers are
+    taken (a list or object becomes ""), and lone surrogates such as \ud800,
+    which JSON allows but UTF-8 can't hold, are dropped: stored, they made
+    every page that lists PCs fail."""
+    if isinstance(v, bool) or not isinstance(v, (str, int, float)):
+        return ""
+    return _BAD_CHARS.sub("", str(v))[:n]
+
+
+def _email(v) -> str:
+    """A reported email address, lower-cased, or "" if it isn't one."""
+    e = _clip(v, 254).strip().lower()
+    return e if _EMAIL.match(e) else ""
+
+
+def _list(v) -> list:
+    return v if isinstance(v, list) else []
+
+
+def _body() -> dict | None:
+    """The request's JSON object, or None when it isn't one."""
+    body = request.get_json(silent=True)
+    return body if isinstance(body, dict) else None
 
 
 def create_device_app(store: Store, master_key: bytes, checkin_interval: int,
@@ -99,15 +127,17 @@ def create_device_app(store: Store, master_key: bytes, checkin_interval: int,
         ip = client_ip()
         if not limiter.allow(f"enroll:{ip}", limit=10, per_seconds=3600):
             return jsonify(error="too many attempts"), 429
-        body = request.get_json(silent=True) or {}
+        body = _body()
+        if body is None:
+            return jsonify(error="expected a JSON object"), 400
         expected = store.get_setting("enroll_code")
-        given = str(body.get("code") or "").strip().upper()
+        given = _clip(body.get("code"), 64).strip().upper()
         if (not expected or store.get_setting("enroll_open", "1") != "1"
                 or not hmac.compare_digest(given.encode(), expected.encode())):
             store.audit("device", "enroll_refused", f"ip={ip}")
             return jsonify(error="invalid enrollment code"), 403
         try:
-            public_key = crypto.b64d(str(body.get("public_key") or ""))
+            public_key = crypto.b64d(_clip(body.get("public_key"), 4096))
         except Exception:
             public_key = b""
         if not crypto.valid_public_key(public_key):
@@ -135,8 +165,8 @@ def create_device_app(store: Store, master_key: bytes, checkin_interval: int,
         may still carry the last things done before a sign-out), so one PC
         can't write entries into another mailbox's record. Only a few words
         each."""
-        raw = body.get("events") or []
-        if not isinstance(raw, list) or not raw:
+        raw = _list(body.get("events"))
+        if not raw:
             return
         known = {m["email"].lower() for m in store.granted_mailboxes(device["id"])}
         known |= store.recently_revoked_emails(device["id"], REVOKED_EVENT_GRACE)
@@ -145,7 +175,10 @@ def create_device_app(store: Store, master_key: bytes, checkin_interval: int,
         for ev in raw[:MAX_EVENTS]:
             if not isinstance(ev, dict):
                 continue
-            email = _clip(ev.get("email"), 254).strip().lower()
+            given = _clip(ev.get("email"), 254).strip()
+            email = _email(given)
+            if given and not email:
+                continue            # named a mailbox, but not as an address
             kind = _clip(ev.get("kind"), 32).strip()
             if not kind or (email and email not in known) \
                     or (not email and not kind.startswith("app_")):
@@ -153,6 +186,8 @@ def create_device_app(store: Store, master_key: bytes, checkin_interval: int,
             try:
                 at = float(ev.get("t"))
             except (TypeError, ValueError):
+                at = now
+            if at != at:                    # NaN
                 at = now
             at = min(max(at, now - event_retention), now + 300)
             detail = ev.get("detail") if isinstance(ev.get("detail"), dict) else {}
@@ -168,10 +203,10 @@ def create_device_app(store: Store, master_key: bytes, checkin_interval: int,
     def handle_takeovers(device, body: dict) -> None:
         """Accounts the user agreed to hand over, and ones they declined."""
         pending = {t["email"] for t in store.takeovers_for(device["id"], "pending")}
-        for h in (body.get("handover") or [])[:MAX_HANDOVER]:
+        for h in _list(body.get("handover"))[:MAX_HANDOVER]:
             if not isinstance(h, dict):
                 continue
-            email = _clip(h.get("email"), 254).strip().lower()
+            email = _email(h.get("email"))
             if email not in pending:
                 continue            # only what the admin asked for
             existing = store.mailbox_by_email(email)
@@ -185,12 +220,13 @@ def create_device_app(store: Store, master_key: bytes, checkin_interval: int,
                 store.audit("device", "takeover_done",
                             f"{email} on {device['name']} (existing mailbox)")
                 continue
-            password = str(h.get("password") or "")[:512]
+            password = h.get("password")
+            password = password[:512] if isinstance(password, str) else ""
             imap_host = _clip(h.get("imap_host"), 253).strip()
             smtp_host = _clip(h.get("smtp_host"), 253).strip()
             try:
                 imap_port, smtp_port = int(h.get("imap_port")), int(h.get("smtp_port"))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 imap_port = smtp_port = 0
             if (not password or not _HOST.match(imap_host) or not _HOST.match(smtp_host)
                     or not 0 < imap_port < 65536 or not 0 < smtp_port < 65536):
@@ -208,10 +244,10 @@ def create_device_app(store: Store, master_key: bytes, checkin_interval: int,
             store.grant(device["id"], mid)
             store.mark_takeover(device["id"], email, "done")
             store.audit("device", "takeover_done", f"{email} from {device['name']}")
-        for d in (body.get("declined") or [])[:MAX_HANDOVER]:
+        for d in _list(body.get("declined"))[:MAX_HANDOVER]:
             if not isinstance(d, dict):
                 continue
-            email = _clip(d.get("email"), 254).strip().lower()
+            email = _email(d.get("email"))
             if email in pending:
                 store.mark_takeover(device["id"], email, "declined",
                                     _clip(d.get("reason"), 120))
@@ -240,13 +276,15 @@ def create_device_app(store: Store, master_key: bytes, checkin_interval: int,
         if not limiter.allow(f"device:{device['id']}", limit=20, per_seconds=60):
             return jsonify(error="too many check-ins"), 429
 
-        body = request.get_json(silent=True) or {}
+        body = _body()
+        if body is None:
+            return jsonify(error="expected a JSON object"), 400
         reported = []
         held_versions: dict[str, int] = {}
-        for a in (body.get("accounts") or [])[:MAX_ACCOUNTS_REPORTED]:
+        for a in _list(body.get("accounts"))[:MAX_ACCOUNTS_REPORTED]:
             if not isinstance(a, dict):
                 continue
-            email = _clip(a.get("email"), 254).strip().lower()
+            email = _email(a.get("email"))
             if not email:
                 continue
             entry = {"email": email,
@@ -257,14 +295,17 @@ def create_device_app(store: Store, master_key: bytes, checkin_interval: int,
             if entry["managed"]:
                 try:
                     held_versions[email] = int(a.get("version") or 0)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     held_versions[email] = 0
                 # Kept so the panel can tell "still on the old password"
                 # from "the new password is wrong too".
                 entry["version"] = held_versions[email]
             reported.append(entry)
+        # A PC nobody has approved is only seen, not believed: what it says
+        # it holds isn't stored, so a join code alone can't put rows on the
+        # admin's pages.
         store.record_checkin(device["id"], ip, _clip(body.get("app_version"), 40),
-                             reported)
+                             reported if device["status"] == "approved" else [])
 
         out: dict = {"interval": checkin_interval, "lease": lease_for(device["id"])}
         # Token rotation: the PC used its new token, so the old one can go; or

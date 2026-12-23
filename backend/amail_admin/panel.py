@@ -32,6 +32,7 @@ import re
 import secrets
 import smtplib
 import socket
+import sqlite3
 import ssl
 import threading
 import time
@@ -628,6 +629,23 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
 
     # ----- helpers -----
 
+    def parse_report(dev) -> list[dict]:
+        """What a PC last said it holds. One bad row (stored before PCs'
+        text was cleaned, or not JSON at all) must not take a page down:
+        anything that isn't an account entry is dropped, and text UTF-8
+        can't hold is cleaned."""
+        try:
+            raw = json.loads(dev["report"] or "[]")
+        except (ValueError, TypeError):
+            return []
+        out = []
+        for a in raw if isinstance(raw, list) else []:
+            if not isinstance(a, dict):
+                continue
+            out.append({k: (v.encode("utf-8", "replace").decode("utf-8")
+                            if isinstance(v, str) else v) for k, v in a.items()})
+        return out
+
     def is_online(dev) -> bool:
         return bool(dev["last_seen"]) and time.time() - dev["last_seen"] < online_window
 
@@ -641,7 +659,7 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
         for dev in store.devices():
             if dev["status"] != "approved" or not is_online(dev):
                 continue
-            for r in json.loads(dev["report"] or "[]"):
+            for r in parse_report(dev):
                 if r.get("managed") and r.get("status") == "running":
                     out.setdefault(str(r.get("email", "")).lower(), []).append(
                         (dev["id"], dev["name"]))
@@ -672,7 +690,7 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
     def device_view(dev) -> dict:
         """A device plus the state of every account on it."""
         report = {str(a.get("email", "")).lower(): a
-                  for a in json.loads(dev["report"] or "[]")}
+                  for a in parse_report(dev)}
         online = is_online(dev)
         rows = []
         granted = set()
@@ -1034,7 +1052,7 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
             try:
                 start = datetime.strptime(day, "%Y-%m-%d")
                 since, until = start.timestamp(), (start + timedelta(days=1)).timestamp()
-            except ValueError:
+            except (ValueError, OverflowError, OSError):   # 9999-12-31 has no next day
                 day = ""
         q = (request.args.get("q") or "").strip()[:80]
         view = "list" if request.args.get("view") == "list" else "pc"
@@ -1389,11 +1407,22 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
                       "mailboxes.", "bad")
                 return redirect(url_for("mailboxes"))
         for k in ("imap_port", "smtp_port"):
-            if not f[k].isdigit() or not 0 < int(f[k]) < 65536:
+            if not re.fullmatch(r"[0-9]{1,5}", f[k]) or not 0 < int(f[k]) < 65536:
                 flash("Ports must be numbers between 1 and 65535.", "bad")
                 return redirect(url_for("mailboxes"))
             f[k] = int(f[k])
         entries, bad = parse_import(request.form.get("lines") or "")
+        # The same address twice in the pasted list: the first line counts.
+        seen: set[str] = set()
+        repeated = 0
+        unique = []
+        for e in entries:
+            if e["email"] in seen:
+                repeated += 1
+                continue
+            seen.add(e["email"])
+            unique.append(e)
+        entries = unique
         if not entries:
             flash("No usable lines. Use one mailbox per line: "
                   "email:password (or email,password,display name).", "bad")
@@ -1408,25 +1437,38 @@ def create_panel_app(cfg: Config, store: Store, master_key: bytes,
                 flash(f"Nothing imported. The first mailbox ({e['email']}) "
                       f"couldn't sign in with these settings: {err}", "bad")
                 return redirect(url_for("mailboxes"))
-        for e in new:
-            mid = store.add_mailbox(e["email"], e["display_name"], f["imap_host"],
-                                    f["imap_port"], f["smtp_host"], f["smtp_port"],
-                                    b"pending")
-            store.update_mailbox(mid, display_name=e["display_name"],
-                                 imap_host=f["imap_host"], imap_port=f["imap_port"],
-                                 smtp_host=f["smtp_host"], smtp_port=f["smtp_port"],
-                                 password_enc=crypto.encrypt_stored(
-                                     master_key, e["password"], f"mailbox:{mid}"))
+        added = 0
+        try:
+            for e in new:
+                try:
+                    mid = store.add_mailbox(e["email"], e["display_name"], f["imap_host"],
+                                            f["imap_port"], f["smtp_host"], f["smtp_port"],
+                                            b"pending")
+                except sqlite3.IntegrityError:
+                    existing += 1        # added meanwhile (another tab, a hand-over)
+                    continue
+                store.update_mailbox(mid, display_name=e["display_name"],
+                                     imap_host=f["imap_host"], imap_port=f["imap_port"],
+                                     smtp_host=f["smtp_host"], smtp_port=f["smtp_port"],
+                                     password_enc=crypto.encrypt_stored(
+                                         master_key, e["password"], f"mailbox:{mid}"))
+                added += 1
+        finally:
+            # Written even if something above failed, so a partial import is
+            # never missing from the audit log.
+            store.audit(actor(), "mailboxes_imported",
+                        f"{added} added, {existing} already there, "
+                        f"{repeated} repeated, {len(bad)} bad lines")
         remember_mailhost(f)
-        store.audit(actor(), "mailboxes_imported",
-                    f"{len(new)} added, {existing} already there, {len(bad)} bad lines")
-        msg = f"{len(new)} mailbox(es) added."
+        msg = f"{added} mailbox(es) added."
         if existing:
             msg += f" {existing} were already in the list and were left as they are."
+        if repeated:
+            msg += f" {repeated} line(s) repeated an address earlier in the list and were skipped."
         if bad:
             msg += (f" {len(bad)} line(s) could not be read: "
                     + "; ".join(bad[:5]) + (" …" if len(bad) > 5 else ""))
-        flash(msg, "ok" if new else "bad")
+        flash(msg, "ok" if added else "bad")
         return redirect(url_for("mailboxes"))
 
     @app.post("/mailboxes/add")

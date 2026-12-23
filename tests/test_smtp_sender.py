@@ -59,10 +59,18 @@ class TestParseRcpts:
         result = parse_rcpts("a@a.com,,b@b.com")
         assert result == ["a@a.com", "b@b.com"]
 
-    def test_display_name_preserved(self):
-        addr = '"Bob Smith" <bob@example.com>'
-        result = parse_rcpts(addr)
-        assert result == [addr]
+    def test_display_name_gives_the_address(self):
+        # Envelope recipients: only the address goes in RCPT TO.
+        assert parse_rcpts('"Bob Smith" <bob@example.com>') == ["bob@example.com"]
+
+    def test_comma_inside_quoted_name_is_one_recipient(self):
+        # BUG-03: '"Smith, Al, Jr"' used to become RCPT TO:<Smith>, <Al>, <Jr>.
+        assert parse_rcpts('"Smith, Al, Jr" <al@x.com>, z@x.com') == [
+            "al@x.com", "z@x.com"]
+
+    def test_semicolons_split_but_not_inside_quotes(self):
+        assert parse_rcpts('"Doe; Jane" <j@x.com>; k@x.com', "c@x.com") == [
+            "j@x.com", "k@x.com", "c@x.com"]
 
     def test_no_fields_returns_empty(self):
         assert parse_rcpts() == []

@@ -46,15 +46,21 @@ def _thumb_data_uri(path: str, size: int = 22) -> str:
     return f"data:image/png;base64,{b64}"
 
 
+# The header's font is a generic family on purpose: a name such as 'Segoe UI'
+# could be redefined by an @font-face in the email, a generic family can't.
+_HEADER_FONT = "system-ui,-apple-system,sans-serif"
+
+
 def _reader_css() -> str:
-    """Per-message CSS from the CURRENT theme — theme switches apply to
-    newly opened emails."""
+    """Per-message CSS for the page around the email (AMail's header), from
+    the CURRENT theme — theme switches apply to newly opened emails. The
+    email's own styles never see this page: see build_message_document."""
     return f"""
 body {{ margin:0; background:{theme.CONTENT_BG}; }}
 /* The header sits on the same white as the body so the message reads as one
    sheet; a hairline is all that separates them. */
 .mail-header {{
-  font-family:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;
+  font-family:{_HEADER_FONT};
   background:{theme.CONTENT_BG}; border-bottom:1px solid {theme.CONTENT_BORDER}; padding:20px 24px 16px;
 }}
 .mail-header .subject {{
@@ -92,6 +98,19 @@ body {{ margin:0; background:{theme.CONTENT_BG}; }}
   padding:20px 24px 32px; max-width:760px;
   word-wrap:break-word; overflow-wrap:break-word;
 }}
+"""
+
+
+def _body_css() -> str:
+    """The email body's own look, inside its shadow root (see
+    build_message_document): the email may restyle these, nothing else."""
+    return f"""
+.mail-body {{
+  font-family:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;
+  font-size:14px; line-height:1.6; color:{theme.CONTENT_TEXT};
+  padding:20px 24px 32px; max-width:760px;
+  word-wrap:break-word; overflow-wrap:break-word;
+}}
 .mail-body blockquote {{
   margin:8px 0 8px 0; padding:2px 0 2px 14px;
   border-left:3px solid {theme.CONTENT_BORDER}; color:{theme.CONTENT_DIM};
@@ -108,6 +127,12 @@ body {{ margin:0; background:{theme.CONTENT_BG}; }}
 
 
 _CID_MAX_BYTES = 5 * 1024 * 1024  # skip huge inline images: avoid giant HTML
+# All inline images of one email together, as they end up in the page. A
+# cid referenced over and over is pasted in full each time (an <img> can't
+# point at another one's data), so the total, not each image, is capped:
+# past it, further references show nothing instead of growing the page.
+_CID_TOTAL_MAX = 24 * 1024 * 1024
+_CID_REF_RE = re.compile(r"""src=(["'])cid:([^"']*)\1""")
 
 # Only non-scriptable raster types may be embedded as data URIs.
 # image/svg+xml is intentionally excluded — SVG can contain scripts.
@@ -128,48 +153,66 @@ def resolve_cid_images(body_html: str, attachments_json: str) -> str:
     except Exception:
         return body_html
 
-    def data_uri_for(item) -> str | None:
-        path = Path(str(item["path"]))
-        if not path.is_file() or path.stat().st_size > _CID_MAX_BYTES:
-            return None
-        mime = mimetypes.guess_type(path.name)[0] or "image/png"
-        if mime not in _SAFE_IMAGE_MIMES:
-            return None  # never embed scriptable/non-image content
-        b64 = base64.b64encode(path.read_bytes()).decode("ascii")
-        return f'src="data:{mime};base64,{b64}"'
+    cache: dict[int, str | None] = {}
 
+    def data_uri_for(item) -> str | None:
+        """The image as a data: URI, read once however often it is used."""
+        key = id(item)
+        if key not in cache:
+            cache[key] = None
+            try:
+                path = Path(str(item["path"]))
+                if path.is_file() and path.stat().st_size <= _CID_MAX_BYTES:
+                    mime = mimetypes.guess_type(path.name)[0] or "image/png"
+                    if mime in _SAFE_IMAGE_MIMES:  # never scriptable content
+                        b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+                        cache[key] = f"data:{mime};base64,{b64}"
+            except Exception:
+                pass                # one bad item must not break rendering
+        return cache[key]
+
+    by_cid: dict[str, dict] = {}
     leftover_images = []  # image items with no cid (pre-cid-era rows)
     for item in items:
         try:
             cid = str(item.get("cid", ""))
-            if not cid:
-                leftover_images.append(item)
-                continue
-            uri = data_uri_for(item)
-            if not uri:
-                continue
-            body_html = body_html.replace(f'src="cid:{cid}"', uri)
-            body_html = body_html.replace(f"src='cid:{cid}'", uri)
-        except Exception:
-            continue  # one bad item must not break rendering
-
-    # Fallback for messages synced before cid tracking existed: map any
-    # remaining cid: references to this message's own image attachments
-    # in order — the common signature-image case resolves correctly.
-    remaining = re.findall(r"src=[\"\'](cid:[^\"\']+)[\"\']", body_html)
-    for ref, item in zip(remaining, leftover_images):
-        try:
-            uri = data_uri_for(item)
-            if not uri:
-                continue
-            body_html = body_html.replace(f'src="{ref}"', uri)
-            body_html = body_html.replace(f"src='{ref}'", uri)
         except Exception:
             continue
-    return body_html
+        if cid:
+            by_cid.setdefault(cid, item)
+        else:
+            leftover_images.append(item)
+    # Messages synced before cid tracking existed: unknown cid: references
+    # map to this message's own image attachments in order of first use, so
+    # the common signature-image case resolves correctly.
+    fallback: dict[str, dict] = {}
+    for mt in _CID_REF_RE.finditer(body_html):
+        ref = mt.group(2)
+        if ref not in by_cid and ref not in fallback and leftover_images:
+            fallback[ref] = leftover_images.pop(0)
+
+    budget = [_CID_TOTAL_MAX]
+
+    def repl(mt):
+        ref = mt.group(2)
+        item = by_cid.get(ref) or fallback.get(ref)
+        if item is None:
+            return mt.group(0)
+        uri = data_uri_for(item)
+        if not uri:
+            return mt.group(0)
+        if len(uri) > budget[0]:
+            return 'src=""'
+        budget[0] -= len(uri)
+        return f'src="{uri}"'
+
+    return _CID_REF_RE.sub(repl, body_html)
 
 
-_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+# [^<>]: a tag never spans another "<". With [^>], every unclosed "<img" in
+# a crafted email scanned to the end of the body: quadratic, seconds of
+# frozen UI for a few hundred KB.
+_IMG_TAG_RE = re.compile(r"<img\b[^<>]*>", re.IGNORECASE)
 _IMG_SRC_RE = re.compile(r"""src\s*=\s*(["'])(.*?)\1""", re.IGNORECASE | re.DOTALL)
 
 
@@ -200,11 +243,74 @@ def build_message_document(m: EmailMessage, header: str) -> tuple[str, list[str]
     if m.body_html and m.attachments:
         body = resolve_cid_images(body, m.attachments)
     body, image_srcs = wrap_body_images(body)
-    doc = (
+    return wrap_document(header, body), image_srcs
+
+
+_TEMPLATE_TAG_RE = re.compile(r"<(/?)template\b", re.IGNORECASE)
+_STYLE_BLOCK_RE = re.compile(r"(<style\b[^>]*>)(.*?)(</style\s*>)", re.IGNORECASE | re.DOTALL)
+# "html", "body" and ":root" where they are selectors (the next of { } ;
+# after them is "{"), not part of a class, id or longer name.
+_PAGE_SELECTOR_RE = re.compile(
+    r"(?<![-\w.#:])(?:html\s+body|html|body|:root)(?![-\w])(?=[^{};]*\{)",
+    re.IGNORECASE)
+_BODY_TAG_RE = re.compile(r"<body\b([^>]*)>", re.IGNORECASE)
+_ATTR_RE = re.compile(r"""([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""")
+
+
+def _page_styles_to_host(body: str) -> tuple[str, str]:
+    """Newsletters set their page look on <body> and on body/html rules.
+    Inside the shadow root there is no page, so those would be lost (grey
+    backgrounds gone, white text on white): they are pointed at the box
+    holding the email (:host) instead. Returns (body, extra css)."""
+    body = _STYLE_BLOCK_RE.sub(
+        lambda m: m.group(1) + _PAGE_SELECTOR_RE.sub(":host", m.group(2)) + m.group(3),
+        body)
+    extra = ""
+    tag = _BODY_TAG_RE.search(body)
+    if tag:
+        attrs = {}
+        for m in _ATTR_RE.finditer(tag.group(1)):
+            val = next(g for g in m.groups()[1:] if g is not None)
+            attrs[m.group(1).lower()] = html.unescape(val)
+        decls = []
+        if attrs.get("bgcolor"):
+            decls.append(f"background-color:{attrs['bgcolor']}")
+        if attrs.get("text"):
+            decls.append(f"color:{attrs['text']}")
+        if attrs.get("style"):
+            decls.append(attrs["style"])
+        if decls:
+            # Only the email's own scope can see this rule; "<" is removed so
+            # the text can't end the <style> it goes in.
+            extra = ":host{" + ";".join(decls).replace("<", "") + "}"
+    return body, extra
+
+
+def wrap_document(header: str, body: str) -> str:
+    """AMail's header, then the email in a box of its own.
+
+    The email goes in a shadow root (declarative, since scripts are off), so
+    its <style> rules apply to the email alone: it can't hide or restyle
+    AMail's header, or draw a different sender in its place. The box around
+    it clips everything the email paints (contain:paint also holds
+    position:fixed), so nothing in the email can cover the header either.
+    "<template" in the email is renamed so it can't close the shadow root
+    early and put markup on AMail's page."""
+    body = _TEMPLATE_TAG_RE.sub(r"<\1amail-template", body)
+    body, page_css = _page_styles_to_host(body)
+    return (
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
         f"<style>{_reader_css()}</style></head><body>"
-        f"{header}<div class=\"mail-body\">{body}</div></body></html>")
-    return doc, image_srcs
+        f"{header}"
+        # contain:paint clips what the email paints to this box (fixed
+        # elements included); no overflow:hidden, which can stop a long
+        # email from continuing onto the next printed page.
+        "<div class=\"mail-sheet\" style=\"contain:paint;position:relative\">"
+        "<div class=\"mail-host\">"
+        "<template shadowrootmode=\"open\">"
+        f"<style>{_body_css()}{page_css}</style>"
+        f"<div class=\"mail-body\">{body}</div>"
+        "</template></div></div></body></html>")
 
 
 def message_header_html(m: EmailMessage, accent: str = "") -> str:
@@ -221,7 +327,9 @@ def message_header_html(m: EmailMessage, accent: str = "") -> str:
         if dt.tzinfo is not None:
             dt = dt.astimezone()  # user's local timezone
         when = dt.strftime("%d %b %Y &nbsp;·&nbsp; %H:%M")
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError, OSError):
+        # OverflowError: year 9999 shifted into a zone ahead of UTC;
+        # OSError: dates Windows' localtime refuses (before 1970).
         when = str(m.date or "")[:16].replace("T", " &nbsp;·&nbsp; ")
     # Every field can be None for some senders — html.escape(None) raises
     # (NoneType has no .replace), which used to leave the reader blank. Coerce
@@ -358,6 +466,26 @@ def request_blocked(url: QUrl, main_frame: bool) -> bool:
         return bool(url.host()) or not main_frame
     # Windows hands these to the file-sharing client too.
     return scheme in ("smb", "cifs", "nfs", "afp", "webdav", "davs", "dav")
+
+
+_MAILTO_KEEP = frozenset({"to", "cc", "bcc", "subject", "body"})
+
+
+def safe_mailto(url: QUrl) -> QUrl:
+    """A mailto: link from an email with only the fields a message needs.
+    Some mail programs honour ?attach=/?attachment= and would add a local
+    file the email named to the draft."""
+    from PySide6.QtCore import QUrlQuery
+    q = QUrlQuery(url)
+    keep = QUrlQuery()
+    for k, v in q.queryItems(QUrl.ComponentFormattingOption.FullyEncoded):
+        if k.lower() in _MAILTO_KEEP:
+            keep.addQueryItem(k, v)
+    out = QUrl(url)
+    out.setQuery(keep)
+    if keep.isEmpty():
+        out.setQuery(None)
+    return out
 
 
 class _NetworkPathBlocker(QWebEngineUrlRequestInterceptor):
@@ -535,6 +663,8 @@ class Reader(QWebEngineView):
                 return
             self.attachment_clicked.emit(url.toLocalFile())
         elif url.scheme().lower() in self._EXTERNAL_SCHEMES:
+            if url.scheme().lower() == "mailto":
+                url = safe_mailto(url)
             QDesktopServices.openUrl(url)
 
     def _on_image(self, index: int):
@@ -581,8 +711,7 @@ class Reader(QWebEngineView):
             # Never leave the pane blank: fall back to a minimal safe render.
             self._images = []
             safe = html.escape(m.body_text or "").replace("\n", "<br>")
-            self._render(f"<html><body>{header}<div class='mail-body'>{safe}"
-                         "</div></body></html>")
+            self._render(wrap_document(header, safe))
 
 
 class ReaderPane(QWidget):

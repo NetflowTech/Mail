@@ -96,7 +96,10 @@ def format_local_date(iso_date: str) -> str:
     except ValueError:
         return iso_date or ""
     if dt.tzinfo is not None:
-        dt = dt.astimezone()
+        try:
+            dt = dt.astimezone()
+        except (OverflowError, OSError):    # year 9999 ahead of UTC, etc.
+            return iso_date or ""
     return dt.strftime("%d %b %Y %H:%M")
 
 
@@ -405,8 +408,11 @@ def forwarded_attachment_paths(attachments_json: str | None) -> list[str]:
     for item in (items if isinstance(items, list) else []):
         if not isinstance(item, dict) or str(item.get("cid", "")):
             continue
-        p = str(item.get("path", ""))
-        if p and os.path.isfile(p) and p not in out:
+        # Only files in AMail's own mail folders: the path comes from the
+        # database, and a restored backup could name any file on the PC.
+        from ..safe_paths import safe_app_file
+        p = safe_app_file(str(item.get("path", "")))
+        if p and p not in out:
             out.append(p)
     return out
 
@@ -2227,8 +2233,9 @@ class ComposeDialog(QDialog):
             if not isinstance(item, dict):
                 continue
             cid = str(item.get("cid", ""))
-            path = str(item.get("path", ""))
-            if cid and path and os.path.isfile(path):
+            from ..safe_paths import safe_app_file
+            path = safe_app_file(str(item.get("path", "")))
+            if cid and path:
                 inline.append({"cid": cid, "path": path})
         return q_html, q_plain, inline
 

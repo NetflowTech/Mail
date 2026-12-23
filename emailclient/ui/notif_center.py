@@ -25,7 +25,7 @@ def _format_when(created_at: str | None) -> str:
     try:
         dt = datetime.fromisoformat(created_at).astimezone()
         return dt.strftime("%d %b · %H:%M")
-    except ValueError:
+    except (ValueError, OverflowError, OSError):
         return created_at[:16].replace("T", " ")
 
 
@@ -56,6 +56,7 @@ class _NotifCard(QFrame):
         col = QVBoxLayout()
         col.setSpacing(3)
         title_lbl = QLabel(title or "")
+        title_lbl.setTextFormat(Qt.TextFormat.PlainText)
         tf = QFont()
         tf.setPixelSize(13)
         # Read notifications are lighter weight + dimmed so unread ones stand out.
@@ -66,11 +67,13 @@ class _NotifCard(QFrame):
         col.addWidget(title_lbl)
 
         body_lbl = QLabel(_elide(body))
+        body_lbl.setTextFormat(Qt.TextFormat.PlainText)
         body_lbl.setStyleSheet(
             f"color: {theme.TEXT_DIM}; font-size: 12px; border: none;")
         col.addWidget(body_lbl)
 
         when_lbl = QLabel(when)
+        when_lbl.setTextFormat(Qt.TextFormat.PlainText)
         when_lbl.setStyleSheet(
             f"color: {theme.TEXT_FAINT}; font-size: 11px; border: none;")
         when_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)

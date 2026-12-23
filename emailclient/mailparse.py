@@ -74,6 +74,10 @@ def _placeholder(account_id: int, folder: str, uid: int,
 def _sanitize_filename(name: str, fallback: str) -> str:
     """Keep only a safe basename: strip path separators, NULs and colons."""
     name = (name or "").replace("\x00", "")
+    # Bidirectional overrides and invisible characters, as sender names lose
+    # them: "invoice\u202efdp.exe" would show as "invoiceexe.pdf".
+    from .sender_name import _INVISIBLE
+    name = _INVISIBLE.sub("", name)
     # Take the last path component for both separator styles.
     name = name.replace("\\", "/").rsplit("/", 1)[-1].strip()
     # A colon is a drive letter on Windows: joining the attachment folder with

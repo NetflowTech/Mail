@@ -433,6 +433,7 @@ class MainWindow(QMainWindow):
             self._outbox.sent.connect(self._on_outbox_sent)
             self._outbox.failed.connect(self._on_outbox_failed)
             self._outbox.held.connect(self._on_outbox_held)
+            self._outbox.partial.connect(self._on_outbox_partial)
 
         # Approval queue housekeeping: refresh the approval-accounts cache, the
         # admin pending badge, and reconcile our submitted emails' status.
@@ -2486,6 +2487,24 @@ class MainWindow(QMainWindow):
             notify.send("AMail", "Email not sent — see the reason",
                         sound="default")
         self._show_send_failed(outbox_id, reason, str(error or ""))
+
+    def _on_outbox_partial(self, outbox_id: int, note: str):
+        """The email went out, but the server refused some recipients. Say
+        who, so the user can fix those addresses. No "Try again": that would
+        send it again to everyone who already has it."""
+        row = self.db.get_outbox(outbox_id)
+        subject = (row["subject"] if row is not None else "") or "(no subject)"
+        self.statusBar().showMessage(
+            "⚠ Email sent, but some recipients were refused", 0)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Some recipients didn't get it")
+        box.setText(f"“{subject}” was sent, but the mail server refused "
+                    "some of the recipients.")
+        box.setInformativeText(
+            "Check these addresses and send it to them again:\n\n" + note)
+        box.addButton("Close", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
 
     def _show_send_failed(self, outbox_id: int, reason: str, raw: str) -> None:
         row = self.db.get_outbox(outbox_id)

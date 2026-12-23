@@ -177,6 +177,33 @@ def export_accounts(db, passphrase: str) -> bytes:
     return seal(passphrase, raw)
 
 
+def merge_msal_caches(current: str | None, imported: str) -> str | None:
+    """The Microsoft sign-in cache with the imported one's entries added.
+
+    Replacing the cache outright signed this PC's own Microsoft accounts
+    out. MSAL's cache is JSON: sections (AccessToken, RefreshToken,
+    Account…) of entries keyed by account and app. Entries already on this
+    PC win over imported ones for the same key. None: nothing to write (the
+    imported cache is unreadable)."""
+    try:
+        new = json.loads(imported)
+        assert isinstance(new, dict)
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        old = json.loads(current) if current else {}
+        assert isinstance(old, dict)
+    except Exception:  # noqa: BLE001
+        old = {}        # this PC's cache is unreadable: nothing to keep
+    merged = dict(new)
+    for section, entries in old.items():
+        if isinstance(entries, dict) and isinstance(merged.get(section), dict):
+            merged[section] = {**merged[section], **entries}
+        else:
+            merged[section] = entries
+    return json.dumps(merged)
+
+
 def import_accounts(db, blob: bytes, passphrase: str, max_add: int | None = None):
     """Decrypt *blob* and recreate accounts/groups/credentials.
 
@@ -190,7 +217,10 @@ def import_accounts(db, blob: bytes, passphrase: str, max_add: int | None = None
     payload = json.loads(raw.decode("utf-8"))
 
     if payload.get("msal_cache"):
-        keyring.set_password(APP_NAME, oauth._CACHE_KEY, payload["msal_cache"])
+        current = keyring.get_password(APP_NAME, oauth._CACHE_KEY)
+        merged = merge_msal_caches(current, payload["msal_cache"])
+        if merged is not None:
+            keyring.set_password(APP_NAME, oauth._CACHE_KEY, merged)
 
     existing = {a.email.lower() for a in db.list_accounts()}
     groups = {g["name"]: g["id"] for g in db.list_groups()}

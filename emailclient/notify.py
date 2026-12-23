@@ -38,7 +38,14 @@ def windows_safe_text(text: str) -> str:
     at the start of a line). Ordinary punctuation and non-Latin text stay."""
     text = "".join(ch for ch in (text or "")
                    if ch == " " or (ch.isprintable() and ch not in "$`"))
-    return text.replace('"@', "'@").replace('@"', "@'")
+    text = text.replace('"@', "'@").replace('@"', "@'")
+    # The text sits in a CDATA section of the toast XML: "]]>" would end it
+    # and let the rest add its own elements (a button opening any link, an
+    # image on a network share). Removing one can form another ("]]]>>"),
+    # so repeat until none is left.
+    while "]]>" in text:
+        text = text.replace("]]>", "]] >")
+    return text
 
 
 def _send_macos_native(title: str, body: str) -> None:

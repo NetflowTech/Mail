@@ -1613,3 +1613,125 @@ def test_bulk_password_update_leaves_a_refused_password_alone(env):
                                          "lines": "sales@example.com:WrongPw"})
     m = env["store"].mailbox(mid)
     assert crypto.decrypt_stored(env["master"], m["password_enc"], f"mailbox:{mid}") == "oldpw"
+
+
+# ----- security & bug audit (Dec 2026) -----
+
+PANEL_PAGES = ("/", "/pcs", "/search?q=x", "/export/pcs-and-mailboxes.csv",
+               "/users", "/audit", "/mailboxes")
+
+
+def test_sec01_pending_pc_cannot_break_the_dashboard(env):
+    """A join code alone used to store an email holding \\ud800; every page
+    listing PCs then answered 500 until the PC was deleted."""
+    c = lan(env["panel_app"])
+    login(c, env)
+    _key, device_id, token, _pub = enroll(env["dev"])
+    bad = '{"app_version": "2\\ud800", "accounts": [{"email": "x\\ud800@evil.test",' \
+          ' "status": "running\\ud800", "error": "\\ud800", "managed": true}]}'
+    r = env["dev"].post("/api/v1/checkin", data=bad, content_type="application/json",
+                        headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200 and r.get_json()["state"] == "pending"
+    dev = env["store"].device(device_id)
+    assert json.loads(dev["report"] or "[]") == []      # nothing believed from it
+    for path in PANEL_PAGES + (f"/devices/{device_id}",):
+        assert c.get(path, follow_redirects=True).status_code == 200, path
+    # Once approved, what it reports is cleaned before it is stored.
+    env["store"].set_device_status(device_id, "approved")
+    env["dev"].post("/api/v1/checkin", data=bad, content_type="application/json",
+                    headers={"Authorization": f"Bearer {token}"})
+    stored = env["store"].device(device_id)["report"]
+    stored.encode("utf-8")
+    rows = json.loads(stored)
+    assert rows[0]["email"] == "x@evil.test" and rows[0]["status"] == "running"
+    assert "\\ud800" not in stored                     # cleaned, not stored as is
+    for path in PANEL_PAGES + (f"/devices/{device_id}",):
+        assert c.get(path, follow_redirects=True).status_code == 200, path
+
+
+def test_sec01_a_bad_row_already_stored_does_not_break_pages(env):
+    c = lan(env["panel_app"])
+    login(c, env)
+    _key, device_id, token, _pub = enroll(env["dev"])
+    env["store"].set_device_status(device_id, "approved")
+    env["store"].record_checkin(device_id, "1.2.3.4", "2.1.0",
+                                [{"email": "a\ud800@x.com", "status": "running",
+                                  "managed": True}, "junk", 7])
+    for path in PANEL_PAGES + (f"/devices/{device_id}",):
+        assert c.get(path, follow_redirects=True).status_code == 200, path
+    env["store"]._x("UPDATE devices SET report=? WHERE id=?", ("not json", device_id))
+    for path in PANEL_PAGES + (f"/devices/{device_id}",):
+        assert c.get(path, follow_redirects=True).status_code == 200, path
+
+
+@pytest.mark.parametrize("body", [
+    "[]", '"text"', "42", "null",
+    '{"accounts": "abc", "handover": 5, "declined": {"a": 1}, "events": "x"}',
+    '{"accounts": [{"email": ["a"], "status": {}, "version": 1e400}]}',
+    '{"app_version": {"x": 1}, "accounts": [{"email": 5, "managed": true, "version": "9"}]}',
+    '{"events": [{"email": "a@b.com", "kind": "app_start", "t": "nan"}]}',
+])
+def test_sec13_malformed_checkins_get_400_or_200_never_500(env, body):
+    _key, device_id, token, _pub = enroll(env["dev"])
+    env["store"].set_device_status(device_id, "approved")
+    r = env["dev"].post("/api/v1/checkin", data=body, content_type="application/json",
+                        headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code in (200, 400), (body, r.status_code)
+
+
+@pytest.mark.parametrize("body", [
+    "[]", '"x"', "null", '{"code": ["a"], "public_key": 5}',
+    '{"code": {"a": 1}, "name": ["n"], "os": {}}',
+])
+def test_sec13_malformed_enrolment_gets_4xx(env, body):
+    r = env["dev"].post("/api/v1/enroll", data=body, content_type="application/json")
+    assert 400 <= r.status_code < 500, (body, r.status_code)
+
+
+def test_sec13_out_of_range_values_on_admin_pages(env):
+    c = lan(env["panel_app"])
+    login(c, env)
+    assert c.get("/mailboxes/99999999999999999999999").status_code == 404
+    assert c.get("/users?day=9999-12-31").status_code == 200
+    assert c.get("/users?day=0001-01-01").status_code == 200
+
+
+def test_bug04_repeated_line_in_import_is_skipped_and_audited(env):
+    c = lan(env["panel_app"])
+    tok, _ = login(c, env)
+    store = env["store"]
+    host = {"imap_host": "imap.zoho.com", "imap_port": "993",
+            "smtp_host": "smtp.zoho.com", "smtp_port": "465"}
+    lines = "a@example.com:pw1\nb@example.com:pw2\nA@example.com:pw3\nc@example.com:pw4"
+    r = c.post("/mailboxes/import", data={"csrf": tok, "lines": lines, **host})
+    assert r.status_code == 302
+    assert store.mailbox_count() == 3
+    mb = store.mailbox_by_email("a@example.com")      # the first line counts
+    assert crypto.decrypt_stored(env["master"], mb["password_enc"],
+                                 f"mailbox:{mb['id']}") == "pw1"
+    audit = [a for a in store._q("SELECT * FROM audit") if a["action"] == "mailboxes_imported"]
+    assert audit and "3 added" in audit[-1]["detail"] and "1 repeated" in audit[-1]["detail"]
+    page = c.get("/mailboxes").get_data(as_text=True)
+    assert "repeated an address" in page
+    # Odd port text is a message, not a 500.
+    r = c.post("/mailboxes/import", data={"csrf": tok, "lines": lines,
+                                          **dict(host, imap_port="\u00b2")})
+    assert r.status_code == 302
+
+
+def test_review_international_domains_are_reported(env):
+    _key, device_id, token, _pub = enroll(env["dev"])
+    env["store"].set_device_status(device_id, "approved")
+    _checkin(env, token, [{"email": "Info@München.de", "status": "running",
+                           "managed": False}])
+    rows = json.loads(env["store"].device(device_id)["report"])
+    assert rows[0]["email"] == "info@münchen.de"
+
+
+def test_review_event_with_a_bad_email_is_dropped_not_made_app_wide(env):
+    _key, device_id, token, _pub = enroll(env["dev"])
+    env["store"].set_device_status(device_id, "approved")
+    _checkin(env, token, events=[{"email": "not an address", "kind": "app_start"},
+                                 {"kind": "app_start"}])
+    kinds = [(r["email"], r["kind"]) for r in env["store"]._q("SELECT * FROM events")]
+    assert kinds == [("", "app_start")]

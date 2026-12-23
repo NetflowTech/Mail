@@ -158,8 +158,11 @@ def _local_time(iso: str) -> str:
         if dt.tzinfo is not None:
             dt = dt.astimezone()  # local tz
         return dt.strftime("%d %b %Y  %H:%M")
-    except ValueError:
-        return iso[5:16].replace("T", "  ")
+    except (ValueError, TypeError, OverflowError, OSError):
+        # OverflowError: a year like 9999 shifted into a zone ahead of UTC;
+        # OSError: dates Windows' localtime refuses. One such email must not
+        # empty the whole list.
+        return str(iso or "")[5:16].replace("T", "  ")
 
 
 class MessageDelegate(QStyledItemDelegate):

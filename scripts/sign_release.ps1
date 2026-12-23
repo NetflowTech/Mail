@@ -38,7 +38,11 @@ if (-not $tag) {
     exit 0
 }
 
-$version = $tag.TrimStart("v")
+if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+    Log "ERROR: Latest release tag '$tag' is not vX.Y.Z; not signing it."
+    exit 1
+}
+$version = $tag.Substring(1)
 $installer = "AMail-Setup-$version.exe"
 $sigfile   = "$installer.minisig"
 
@@ -74,7 +78,9 @@ Log "Downloaded $installer"
 
 # Sign it
 # -l (legacy "Ed" format): the only format the 2.0.5 client can verify
-minisign -S -l -m $installerPath -s $KeyPath -x $sigPath
+# -t "version:X.Y.Z": the app and the release workflow refuse a signature
+#    that isn't bound to the version it's for (no replaying an old build).
+minisign -S -l -m $installerPath -s $KeyPath -x $sigPath -t "version:$version"
 if ($LASTEXITCODE -ne 0) {
     Log "ERROR: minisign failed. Check that the key path is correct and has no passphrase."
     Remove-Item -Force -ErrorAction SilentlyContinue $installerPath

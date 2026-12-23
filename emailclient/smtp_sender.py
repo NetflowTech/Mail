@@ -2,7 +2,7 @@
 
 - build_mime: construct an EmailMessage ready to send.
 - send: connect to SMTP and transmit.
-- parse_rcpts: split comma/semicolon-separated address strings.
+- parse_rcpts: the addresses in comma/semicolon-separated address fields.
 """
 from __future__ import annotations
 
@@ -10,7 +10,8 @@ import logging
 import mimetypes
 import smtplib
 from email.message import EmailMessage
-from email.utils import format_datetime, formataddr, make_msgid
+from email.utils import (format_datetime, formataddr, getaddresses,
+                         make_msgid, parseaddr)
 from datetime import datetime, timezone
 from os.path import basename
 
@@ -19,17 +20,81 @@ from . import credentials, google_oauth, nethttp, oauth
 log = logging.getLogger(__name__)
 
 
+def _split_addresses(field: str) -> list[str]:
+    """The field cut at each ',' or ';' that separates addresses: not inside
+    a quoted name, a comment or <...>. Empty pieces ("a@x.com;" left by
+    Outlook, ",,") are dropped. getaddresses() can't be given the field
+    whole: the strict parser in newer Pythons (3.11.10+, 3.12.6+) returns
+    nothing at all for a list ending in a separator."""
+    parts, cur = [], []
+    quoted, depth, angle, escaped = False, 0, False, False
+    for ch in field:
+        if escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif quoted:
+            quoted = ch != '"'
+        elif ch == '"':
+            quoted = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")" and depth:
+            depth -= 1
+        elif ch == "<" and not depth:
+            angle = True
+        elif ch == ">" and not depth:
+            angle = False
+        elif ch in ",;" and not depth and not angle:
+            parts.append("".join(cur))
+            cur = []
+            continue
+        cur.append(ch)
+    parts.append("".join(cur))
+    return [p.strip() for p in parts if p.strip()]
+
+
 def parse_rcpts(*fields: str) -> list[str]:
-    """Split comma/semicolon-separated address strings, strip, drop empties."""
+    """The bare addresses in comma/semicolon-separated address fields.
+
+    Parsed as addresses, not split on every comma: '"Doe, John" <j@x.com>'
+    is one recipient, j@x.com, not the two non-addresses "Doe and John".
+    """
     result = []
     for field in fields:
-        if not field:
-            continue
-        for part in field.replace(";", ",").split(","):
-            addr = part.strip()
-            if addr:
-                result.append(addr)
+        for part in _split_addresses(field or ""):
+            addr = ""
+            for _name, a in getaddresses([part]):
+                if a.strip():
+                    addr = a.strip()
+            if not addr:
+                # Unparseable piece: keep what was typed, so the server
+                # refuses it by name instead of it silently vanishing.
+                addr = parseaddr(part)[1] or part
+            result.append(addr)
     return result
+
+
+class PartialDelivery(Exception):
+    """The server took the email for some recipients and refused others.
+    It HAS gone out, so it must not be sent again; *refused* says to whom it
+    didn't, and why: {address: (code, server text)}."""
+
+    def __init__(self, refused: dict):
+        self.refused = dict(refused or {})
+        super().__init__(describe_refused(self.refused))
+
+
+def describe_refused(refused: dict) -> str:
+    parts = []
+    for addr, why in (refused or {}).items():
+        try:
+            code, text = why
+            text = text.decode("utf-8", "replace") if isinstance(text, bytes) else str(text)
+            parts.append(f"{addr} ({code} {text.strip()})")
+        except (TypeError, ValueError):
+            parts.append(str(addr))
+    return "Not delivered to: " + "; ".join(parts)
 
 
 def from_header(name: str, email: str) -> str:
@@ -149,9 +214,13 @@ def send(account, msg: EmailMessage, all_rcpts: list[str]) -> None:
             password = credentials.password_for_account(account) or ""
             smtp.login(account.email, password)
 
-        smtp.send_message(msg, from_addr=account.email, to_addrs=all_rcpts)
+        refused = smtp.send_message(msg, from_addr=account.email,
+                                    to_addrs=all_rcpts)
     finally:
         try:
             smtp.quit()
         except Exception:
             pass
+    if refused:
+        # Some recipients were refused (all refused raises before this).
+        raise PartialDelivery(refused)

@@ -79,7 +79,7 @@ class _HistoryDialog(QDialog):
         try:
             dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
             return dt.astimezone().strftime("%d %b %Y · %H:%M")
-        except (ValueError, AttributeError):
+        except (ValueError, AttributeError, OverflowError, OSError):
             return _html.escape(str(ts))
 
     def _render(self, entries):
@@ -156,6 +156,7 @@ class _ItemCard(QFrame):
         lay.setSpacing(3)
 
         subj = QLabel(item.get("subject") or "(no subject)")
+        subj.setTextFormat(Qt.TextFormat.PlainText)
         f = subj.font()
         f.setWeight(QFont.Weight.DemiBold)
         f.setPointSize(f.pointSize() + 1)
@@ -165,6 +166,7 @@ class _ItemCard(QFrame):
 
         meta = QLabel(f"From account: {item.get('account_email','')}   ·   "
                       f"To: {item.get('to','')}")
+        meta.setTextFormat(Qt.TextFormat.PlainText)
         meta.setStyleSheet(f"color: {theme.TEXT_DIM};")
         meta.setWordWrap(True)
         lay.addWidget(meta)
@@ -177,12 +179,14 @@ class _ItemCard(QFrame):
         if atts:
             extra += f"   ·   📎 {len(atts)} attachment(s)"
         sub = QLabel(extra)
+        sub.setTextFormat(Qt.TextFormat.PlainText)
         sub.setStyleSheet(f"color: {theme.TEXT_FAINT}; font-size: 11px;")
         lay.addWidget(sub)
 
         preview = (item.get("body_text") or "").strip().replace("\n", " ")
         if preview:
             body = QLabel(preview[:240] + ("…" if len(preview) > 240 else ""))
+            body.setTextFormat(Qt.TextFormat.PlainText)   # quoted outside mail
             body.setWordWrap(True)
             body.setStyleSheet(f"color: {theme.TEXT};")
             lay.addWidget(body)
@@ -430,7 +434,11 @@ class ApprovalQueueDialog(QDialog):
         finally:
             QApplication.restoreOverrideCursor()
         approval.mark_sent(item["id"], error="" if ok else err)
-        if ok:
+        if ok and err:
+            QMessageBox.warning(self, "Approved",
+                                "Email approved and sent, but the mail server "
+                                f"refused some recipients.\n\n{err}")
+        elif ok:
             QMessageBox.information(self, "Approved",
                                     "Email approved and sent.")
         else:
@@ -496,7 +504,10 @@ class ApprovalQueueDialog(QDialog):
                     inline_images=inline_images)
                 rcpts = smtp_sender.parse_rcpts(
                     item.get("to", ""), item.get("cc", ""), item.get("bcc", ""))
-                smtp_sender.send(account, msg, rcpts)
+                try:
+                    smtp_sender.send(account, msg, rcpts)
+                except smtp_sender.PartialDelivery as part:
+                    return True, str(part)   # sent; some recipients refused
                 return True, ""
             except Exception as exc:  # noqa: BLE001
                 return False, str(exc)
@@ -523,6 +534,7 @@ class _ItemDetailDialog(QDialog):
         lay.setSpacing(8)
 
         subj = QLabel(item.get("subject") or "(no subject)")
+        subj.setTextFormat(Qt.TextFormat.PlainText)
         f = subj.font()
         f.setWeight(QFont.Weight.DemiBold)
         f.setPointSize(f.pointSize() + 4)
@@ -537,18 +549,18 @@ class _ItemDetailDialog(QDialog):
             lay.addWidget(lbl)
             return lbl
 
-        hdr(f"<b>From account:</b> {item.get('account_email','')}")
-        hdr(f"<b>To:</b> {item.get('to','')}")
+        hdr(f"<b>From account:</b> {_html.escape(str(item.get('account_email','')))}")
+        hdr(f"<b>To:</b> {_html.escape(str(item.get('to','')))}")
         if item.get("cc"):
-            hdr(f"<b>Cc:</b> {item['cc']}")
+            hdr(f"<b>Cc:</b> {_html.escape(str(item['cc']))}")
         if item.get("bcc"):
-            hdr(f"<b>Bcc:</b> {item['bcc']}")
-        hdr(f"<b>Submitted by:</b> {item.get('sender_label','')}")
+            hdr(f"<b>Bcc:</b> {_html.escape(str(item['bcc']))}")
+        hdr(f"<b>Submitted by:</b> {_html.escape(str(item.get('sender_label','')))}")
         if item.get("ip"):
-            hdr(f"<b>From IP:</b> {item.get('ip')}")
+            hdr(f"<b>From IP:</b> {_html.escape(str(item.get('ip')))}")
         atts = item.get("attachments") or []
         if atts:
-            names = ", ".join(a.get("name", "?") for a in atts)
+            names = _html.escape(", ".join(str(a.get("name", "?")) for a in atts))
             hdr(f"📎 <b>{len(atts)} attachment(s):</b> {names}")
 
         sep = QFrame()

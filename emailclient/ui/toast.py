@@ -35,11 +35,14 @@ class _Card(QFrame):
         dot = QLabel("●")
         dot.setObjectName("toastDot")
         dot.setStyleSheet(f"QLabel#toastDot {{ color: {color}; font-size: 10px;"
-                          " background: transparent; }}")
+                          " background: transparent; }")
         lay.addWidget(dot, 0, Qt.AlignmentFlag.AlignTop)
 
         text = QVBoxLayout()
+        # Sender and subject come from the email: plain text, never markup
+        # (QLabel's automatic format would render "<b style=…>" as HTML).
         t = QLabel(title)
+        t.setTextFormat(Qt.TextFormat.PlainText)
         f = QFont()
         f.setWeight(QFont.Weight.DemiBold)
         t.setFont(f)
@@ -47,6 +50,7 @@ class _Card(QFrame):
         t.setObjectName("toastTitle")
         t.setStyleSheet("QLabel#toastTitle { background: transparent; }")
         s = QLabel(subject)
+        s.setTextFormat(Qt.TextFormat.PlainText)
         s.setWordWrap(True)
         s.setObjectName("toastSubject")
         s.setStyleSheet(f"QLabel#toastSubject {{ color: {theme.TEXT_DIM}; background: transparent; }}")

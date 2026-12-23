@@ -181,6 +181,10 @@ class Database:
         self.conn.commit()
         # 'target' = destination folder for a 'move' op (empty for delete/spam).
         self._ensure_column("pending_ops", "target", "TEXT NOT NULL DEFAULT ''")
+        # Connection failures while running the op, and how far a COPY-based
+        # move got (1 = copied, only the delete is left): see imap_worker.
+        self._ensure_column("pending_ops", "attempts", "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column("pending_ops", "stage", "INTEGER NOT NULL DEFAULT 0")
         self._migrate_account_colors()
         self._migrate_attachment_inline()
         self._migrate_sent_read()
@@ -884,6 +888,35 @@ class Database:
                 (account_id, folder, uidvalidity, last_seen_uid))
             self.conn.commit()
 
+    # Rows whose server UID stopped meaning anything sit below this, out of
+    # the way of the local Sent copies (-outbox id) and of every real UID.
+    STALE_UID_BASE = 1_000_000_000
+
+    def forget_folder_uids(self, account_id: int, folder: str) -> int:
+        """The server rebuilt *folder* (new UIDVALIDITY): every UID stored for
+        it now means nothing, or another email.
+
+        The rows stay (nothing the user had is lost) but leave the UID space:
+        each gets a unique negative uid, so the refetch can't collide with
+        them and no action is ever sent to the server for a stale UID. When
+        the server's copy of one comes back, save_message() puts it back in
+        place by Message-ID, like a local Sent copy. Queued actions naming the
+        old UIDs are dropped and the history backfill restarts. Returns how
+        many rows were re-keyed."""
+        with self._lock:
+            n = self.conn.execute(
+                "UPDATE messages SET uid = -(? + id)"
+                " WHERE account_id=? AND folder=? AND uid>0",
+                (self.STALE_UID_BASE, account_id, folder)).rowcount
+            self.conn.execute(
+                "DELETE FROM pending_ops WHERE account_id=? AND folder=?"
+                " AND op IN ('delete','spam','move')", (account_id, folder))
+            self.conn.execute(
+                "UPDATE folder_state SET backfill_done=0"
+                " WHERE account_id=? AND folder=?", (account_id, folder))
+            self.conn.commit()
+        return n
+
     def reset_folder_state(self, account_id: int) -> None:
         """Delete all folder_state rows for the account so the next sync backfills."""
         with self._lock:
@@ -1293,6 +1326,39 @@ class Database:
                 self.conn.commit()
         return [{"op": r["op"], "folder": r["folder"], "uid": r["uid"],
                  "target": r["target"]} for r in rows]
+
+    def peek_ops(self, account_id: int) -> list[dict]:
+        """The pending ops for account_id, oldest first, left in the queue:
+        the worker removes each with done_op() once the server has it, so a
+        dropped connection doesn't lose the rest."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT id, op, folder, uid, target, attempts, stage FROM pending_ops"
+                " WHERE account_id=? ORDER BY id ASC", (account_id,)).fetchall()
+        return [{"id": r["id"], "op": r["op"], "folder": r["folder"],
+                 "uid": r["uid"], "target": r["target"],
+                 "attempts": r["attempts"], "stage": r["stage"]} for r in rows]
+
+    def done_op(self, op_id: int) -> None:
+        with self._lock:
+            self.conn.execute("DELETE FROM pending_ops WHERE id=?", (op_id,))
+            self.conn.commit()
+
+    def op_failed_attempt(self, op_id: int) -> int:
+        """Count a connection failure for the op; returns the new total."""
+        with self._lock:
+            self.conn.execute(
+                "UPDATE pending_ops SET attempts=attempts+1 WHERE id=?", (op_id,))
+            self.conn.commit()
+            r = self.conn.execute(
+                "SELECT attempts FROM pending_ops WHERE id=?", (op_id,)).fetchone()
+        return r["attempts"] if r else 0
+
+    def set_op_stage(self, op_id: int, stage: int) -> None:
+        with self._lock:
+            self.conn.execute(
+                "UPDATE pending_ops SET stage=? WHERE id=?", (stage, op_id))
+            self.conn.commit()
 
     # -- folder rules (filters) --
     def add_folder_rule(self, account_id: int, match_from: str, folder: str) -> None:

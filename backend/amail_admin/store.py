@@ -332,6 +332,8 @@ class Store:
         return out
 
     def mailbox(self, mailbox_id: int) -> sqlite3.Row | None:
+        if not 0 < mailbox_id < 2 ** 63:   # SQLite can't even compare it: no such mailbox
+            return None
         rows = self._q("SELECT * FROM mailboxes WHERE id=?", (mailbox_id,))
         return rows[0] if rows else None
 

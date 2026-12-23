@@ -58,6 +58,18 @@ BLOCKED_EXTENSIONS = frozenset({
     ".command", ".terminal", ".tool", ".pkg", ".mpkg", ".dmg", ".workflow",
     ".action", ".scpt", ".scptd", ".applescript", ".osax", ".prefpane",
     ".webloc", ".inetloc", ".fileloc",
+    # Windows themes (load files from any path, network shares included),
+    # diagnostic packages, more scripts, and other files Windows acts on
+    ".theme", ".themepack", ".deskthemepack", ".diagpkg", ".pyzw", ".csh",
+    ".ksh", ".vsw", ".grp", ".contact", ".printerexport", ".msu",
+    ".appcontent-ms",
+})
+
+# Office files that can carry macros. Not blocked (they're everyday work
+# files), but AMail warns before opening one.
+MACRO_EXTENSIONS = frozenset({
+    ".docm", ".dotm", ".xlsm", ".xltm", ".xlsb", ".pptm", ".potm", ".ppsm",
+    ".sldm",
 })
 
 
@@ -74,6 +86,11 @@ def real_extension(path: str) -> str:
 def is_blocked(path: str) -> bool:
     """True when AMail must not launch this file."""
     return real_extension(path) in BLOCKED_EXTENSIONS
+
+
+def may_have_macros(path: str) -> bool:
+    """True for an Office file that can run macros when opened."""
+    return real_extension(path) in MACRO_EXTENSIONS
 
 
 # --- internet tag -----------------------------------------------------------

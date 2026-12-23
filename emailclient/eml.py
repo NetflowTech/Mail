@@ -89,9 +89,12 @@ def build_eml(msg: EmailMessage) -> bytes:
         mime.add_alternative(msg.body_html, subtype="html")
 
     for item in _attachment_items(msg.attachments):
-        path = item.get("path", "")
-        if not path or not os.path.isfile(path):
-            continue                    # cache cleared — skip, never fail
+        # Only files in AMail's own mail folders: the path comes from the
+        # database, and a restored backup could name any file on the PC.
+        from .safe_paths import safe_app_file
+        path = safe_app_file(str(item.get("path", "")))
+        if not path:
+            continue                    # cache cleared or not ours — skip, never fail
         try:
             with open(path, "rb") as fh:
                 data = fh.read()

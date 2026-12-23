@@ -178,8 +178,11 @@ class TestBuildEml:
         raw = build_eml(_msg(body_html="<b>Bold</b>"))
         assert b"<b>Bold</b>" in raw
 
-    def test_attachment_included(self, tmp_path):
-        f = tmp_path / "doc.pdf"
+    def test_attachment_included(self, tmp_path, monkeypatch):
+        from emailclient import safe_paths
+        monkeypatch.setattr(safe_paths.config, "data_dir", lambda: tmp_path)
+        (tmp_path / "attachments").mkdir()
+        f = tmp_path / "attachments" / "doc.pdf"
         f.write_bytes(b"PDF_CONTENT")
         msg = _msg(attachments=json.dumps([{"path": str(f), "name": "doc.pdf"}]))
         raw = build_eml(msg)

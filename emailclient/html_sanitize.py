@@ -57,8 +57,35 @@ _DATA_IMAGE = re.compile(r"^data:image/(?:png|gif|jpe?g|webp|bmp);", re.I)
 _IGNORED_IN_URL = re.compile(r"[\x00-\x20\x7f-\x9f]+")
 _STYLE_BAD = re.compile(
     r"expression\s*\(|javascript\s*:|vbscript\s*:|behavior\s*:|-moz-binding"
-    r"|@import|url\s*\(\s*['\"]?\s*(?!https?:|cid:|data:image/)[a-z0-9+.-]+:",
+    r"|@import",
     re.I)
+# Every address a style can load from: url(...) and the strings of
+# image-set(...). Each must be a web, cid: or data:image address; anything
+# else, "//host/x" and "\\host\x" included, names a file share or a local
+# file, and opening it makes Windows send the user's login hash.
+_CSS_URL = re.compile(r"""url\s*\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))""", re.I)
+_CSS_URL_OK = re.compile(r"^(?:https?://|cid:|data:image/(?:png|gif|jpe?g|webp|bmp)[;,])", re.I)
+# Anything in a quoted string that could be an address: a path separator
+# or a scheme. Font names and the like have none.
+_LOOKS_LIKE_ADDRESS = re.compile(r"[/\\:]")
+
+
+def _css_urls_ok(css: str) -> bool:
+    found = [next(g for g in m.groups() if g is not None)
+             for m in _CSS_URL.finditer(css)]
+    if re.search(r"image-set\s*\(", css, re.I):
+        # image-set() takes plain strings as addresses. Rather than find
+        # where its argument ends (a ";" or ")" inside a string fooled
+        # that), every quoted string in the whole style that could be an
+        # address must be an allowed one. Each quote kind is read on its
+        # own, so a string hidden inside the other kind is seen too.
+        for pattern in (r'"([^"]*)"', r"'([^']*)'"):
+            found += [m.group(1) for m in re.finditer(pattern, css)
+                      if _LOOKS_LIKE_ADDRESS.search(m.group(1))]
+    return all(_CSS_URL_OK.match(_IGNORED_IN_URL.sub("", u))
+               for u in found)
+
+
 _CSS_ESCAPE = re.compile(r"\\([0-9a-fA-F]{1,6})\s?|\\(.)")
 
 
@@ -89,7 +116,7 @@ def _style_ok(value: str) -> bool:
         return m.group(2)
     decoded = _CSS_ESCAPE.sub(dec, value)
     decoded = re.sub(r"/\*.*?\*/", "", decoded, flags=re.S)
-    return not _STYLE_BAD.search(decoded)
+    return not _STYLE_BAD.search(decoded) and _css_urls_ok(decoded)
 
 
 class _Sanitizer(HTMLParser):

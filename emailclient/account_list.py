@@ -50,7 +50,10 @@ def added_label(account) -> str:
     except ValueError:
         return raw
     if dt.tzinfo is not None:
-        dt = dt.astimezone()
+        try:
+            dt = dt.astimezone()
+        except (OverflowError, OSError):
+            return raw
     return dt.strftime("%Y-%m-%d %H:%M")
 
 

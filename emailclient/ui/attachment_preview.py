@@ -272,6 +272,17 @@ class AttachmentPreviewDialog(QDialog):
                 "for your protection.\n\nIf you trust the sender, Download "
                 "it and open it from there.")
             return
+        if self._from_mail and attachment_safety.may_have_macros(self._path):
+            ok = QMessageBox.warning(
+                self, "Document with macros",
+                "This document can contain macros: small programs that run "
+                "with your rights. Fake invoices often use them.\n\nOpen it "
+                "only if you expected it from this sender, and don't press "
+                "\"Enable content\" unless you're sure.\n\nOpen it?",
+                QMessageBox.StandardButton.Open | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel)
+            if ok != QMessageBox.StandardButton.Open:
+                return
         # Files saved before attachments carried the internet tag get it now,
         # so the app that opens it treats it as a download.
         if self._from_mail:

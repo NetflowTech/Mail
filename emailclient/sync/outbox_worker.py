@@ -34,6 +34,8 @@ class OutboxWorker(QThread):
     sent = Signal(int)          # outbox row id
     failed = Signal(int, str)   # outbox row id, error message
     held = Signal(int)          # outbox row id sent to the admin approval queue
+    # Sent, but the server refused some recipients: row id, who and why.
+    partial = Signal(int, str)
 
     def __init__(self, db: Database):
         super().__init__()
@@ -63,6 +65,8 @@ class OutboxWorker(QThread):
         sqlite3.Row (or any dict-like object with the expected keys).
         """
         row_id = row["id"]
+        delivered = False
+        refused_note = ""
         try:
             accounts = self.db.list_accounts()
             account = next((a for a in accounts if a.id == row["account_id"]), None)
@@ -109,10 +113,16 @@ class OutboxWorker(QThread):
             all_rcpts = smtp_sender.parse_rcpts(
                 row["to_addrs"], row["cc"], row["bcc"]
             )
-            smtp_sender.send(account, msg, all_rcpts)
+            try:
+                smtp_sender.send(account, msg, all_rcpts)
+            except smtp_sender.PartialDelivery as part:
+                refused_note = str(part)
+            # From here on the email HAS gone out: nothing below may turn the
+            # row into "failed", or Retry would send it a second time.
+            delivered = True
 
             # Mark sent in DB
-            self.db.finish_outbox(row_id, True)
+            self.db.finish_outbox(row_id, True, refused_note)
 
             # If this was an admin-approved "send from sender" release, tell the
             # server the email went out so it leaves the admin queue.
@@ -156,9 +166,24 @@ class OutboxWorker(QThread):
                 self._try_imap_append(account, msg)
 
             self.sent.emit(row_id)
+            if refused_note:
+                self.partial.emit(row_id, refused_note)
 
         except Exception as exc:  # noqa: BLE001
             err = str(exc)
+            if delivered:
+                # Saving the Sent copy (or similar) failed after delivery.
+                log.exception("outbox_worker: row %s was sent, but a later "
+                              "step failed", row_id)
+                try:
+                    self.db.finish_outbox(row_id, True, refused_note)
+                except Exception:  # noqa: BLE001
+                    log.exception("outbox_worker: could not record row %s as sent",
+                                  row_id)
+                self.sent.emit(row_id)
+                if refused_note:
+                    self.partial.emit(row_id, refused_note)
+                return
             log.exception("outbox_worker: failed to send outbox row %s", row_id)
             self.db.finish_outbox(row_id, False, err)
             self.failed.emit(row_id, err)

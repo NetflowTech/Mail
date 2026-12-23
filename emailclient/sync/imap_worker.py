@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime
 import email
 import email.policy
+import imaplib
 import logging
 import random
 import socket
@@ -19,6 +20,12 @@ from ..config import data_dir
 from ..db import Database
 from ..mailparse import parse_message
 from ..models import Account, EmailMessage
+
+# A queued op that breaks the connection this often is given up.
+OP_MAX_ATTEMPTS = 5
+
+# A broken connection, as opposed to the server saying no.
+_CONNECTION_ERRORS = (OSError, imaplib.IMAP4.abort)
 
 log = logging.getLogger(__name__)
 
@@ -190,8 +197,8 @@ class ImapWorker(QThread):
 
         The watermark lives in folder_state (independent of locally stored
         messages, so local deletions never lower it). A UIDVALIDITY mismatch
-        invalidates stored UIDs and forces a re-fetch of the last
-        INITIAL_FETCH_COUNT messages (deduped by save_message's INSERT OR IGNORE).
+        invalidates stored UIDs: the folder's synced rows are dropped and the
+        last INITIAL_FETCH_COUNT messages fetched again.
 
         Returns (genuinely-new messages, initial) where initial is True only on
         the first-ever fetch for this folder (no prior folder_state).
@@ -200,6 +207,13 @@ class ImapWorker(QThread):
         if stored_validity and uidvalidity != stored_validity:
             log.warning("worker %s: UIDVALIDITY changed for %s (%s -> %s), full resync",
                         self.account.email, folder, stored_validity, uidvalidity)
+            # The old rows' UIDs are meaningless now: kept, they made the
+            # refetch skip new mail whose fresh UID matched one, and later
+            # deletes/moves hit whatever email holds that UID today. (0 is
+            # a server that didn't say: nothing is known to have changed.)
+            if uidvalidity:
+                self.db.forget_folder_uids(self.account.id, folder)
+                getattr(self, "_backfill_floor", {}).pop(folder, None)
             last_seen = 0
         initial = (last_seen == 0 and stored_validity == 0)
         if last_seen == 0:
@@ -398,71 +412,110 @@ class ImapWorker(QThread):
         return self._fetch_new(client, "INBOX", uidvalidity)
 
     def _process_ops(self, client, folders: dict) -> None:
-        """Execute pending ops (delete/spam) from db against the server.
+        """Execute pending ops (delete/spam/move…) from db against the server.
 
         folders: dict mapping canonical -> server name (from _resolve_folders).
+
+        Each op leaves the queue only once it has been carried out (or can
+        never be: an unknown op, a folder that doesn't exist). A dropped
+        connection stops here and re-raises, so the op in hand and the rest
+        are tried again on the next connection instead of being lost. An op
+        that has broken the connection OP_MAX_ATTEMPTS times is given up, so
+        one stuck op can't keep every session from reaching new mail.
         """
-        ops = self.db.take_ops(self.account.id)
-        for op_dict in ops:
-            op = op_dict["op"]
-            source_canonical = op_dict["folder"]
-            uid = op_dict["uid"]
+        for op_dict in self.db.peek_ops(self.account.id):
             try:
-                if op == "create_folder":
-                    # 'folder' holds the new folder name; uid is unused.
-                    try:
-                        client.create_folder(source_canonical)
-                    except Exception:
-                        pass  # already exists / server refused — non-fatal
-                    continue
-                if op == "delete_folder":
-                    try:
-                        client.delete_folder(source_canonical)
-                    except Exception:
-                        pass
-                    continue
-                if op == "purge":
-                    # Delete for good from a folder (Trash). 'target' holds
-                    # the mail's Message-ID: see mail_actions.bulk_discard.
-                    self._purge(client, folders.get(source_canonical),
-                                op_dict.get("target") or "")
-                    continue
-                if op == "move":
-                    # Filter rule: move uid from its source folder to a custom
-                    # target folder (the folder name is the server name itself).
-                    target = op_dict.get("target") or None
-                elif op == "delete":
-                    target = folders.get("TRASH")
-                elif op == "spam":
-                    target = folders.get("SPAM")
-                else:
-                    log.warning("worker %s: unknown op %s, skipping", self.account.email, op)
-                    continue
-
-                if not target:
-                    log.warning("worker %s: no server folder for op %s, skipping",
-                                self.account.email, op)
-                    continue
-
-                # Select source folder
-                source_server = "INBOX" if source_canonical == "INBOX" else folders.get(source_canonical)
-                if not source_server:
-                    log.warning("worker %s: unresolvable source folder %s for op %s uid %s, skipping",
-                                self.account.email, source_canonical, op, uid)
-                    continue
-                client.select_folder(source_server)
-
-                try:
-                    client.move([uid], target)
-                except Exception:
-                    # Fallback: copy + delete + expunge
-                    client.copy([uid], target)
-                    client.delete_messages([uid])
-                    client.expunge()
+                self._run_op(client, folders, op_dict)
+            except _CONNECTION_ERRORS:
+                if self.db.op_failed_attempt(op_dict["id"]) < OP_MAX_ATTEMPTS:
+                    raise                   # keep it queued; session reconnects
+                log.error("worker %s: giving up op %s uid %s after %d "
+                          "connection failures", self.account.email,
+                          op_dict["op"], op_dict["uid"], OP_MAX_ATTEMPTS)
             except Exception:
+                # The server refused this one: retrying it every session
+                # would never end, so it goes.
                 log.exception("worker %s: failed to execute op %s uid %s",
-                              self.account.email, op, uid)
-                continue
+                              self.account.email, op_dict["op"], op_dict["uid"])
+            self.db.done_op(op_dict["id"])
+
+    def _run_op(self, client, folders: dict, op_dict: dict) -> None:
+        op = op_dict["op"]
+        source_canonical = op_dict["folder"]
+        uid = op_dict["uid"]
+        if op == "create_folder":
+            # 'folder' holds the new folder name; uid is unused.
+            try:
+                client.create_folder(source_canonical)
+            except _CONNECTION_ERRORS:
+                raise
+            except Exception:
+                pass  # already exists / server refused — non-fatal
+            return
+        if op == "delete_folder":
+            try:
+                client.delete_folder(source_canonical)
+            except _CONNECTION_ERRORS:
+                raise
+            except Exception:
+                pass
+            return
+        if op == "purge":
+            # Delete for good from a folder (Trash). 'target' holds
+            # the mail's Message-ID: see mail_actions.bulk_discard.
+            self._purge(client, folders.get(source_canonical),
+                        op_dict.get("target") or "")
+            return
+        if op == "move":
+            # Filter rule: move uid from its source folder to a custom
+            # target folder (the folder name is the server name itself).
+            target = op_dict.get("target") or None
+        elif op == "delete":
+            target = folders.get("TRASH")
+        elif op == "spam":
+            target = folders.get("SPAM")
+        else:
+            log.warning("worker %s: unknown op %s, skipping", self.account.email, op)
+            return
+
+        if not target:
+            log.warning("worker %s: no server folder for op %s, skipping",
+                        self.account.email, op)
+            return
+
+        # Source folder: INBOX, a special folder by its server name, or a
+        # folder the user made, which is stored under its server name.
+        if source_canonical == "INBOX":
+            source_server = "INBOX"
+        elif source_canonical in folders:
+            source_server = folders.get(source_canonical)
+        else:
+            source_server = source_canonical
+        if not source_server:
+            log.warning("worker %s: unresolvable source folder %s for op %s uid %s, skipping",
+                        self.account.email, source_canonical, op, uid)
+            return
+        client.select_folder(source_server)
+
+        if not op_dict.get("stage"):
+            try:
+                client.move([uid], target)
+                return
+            except _CONNECTION_ERRORS:
+                raise
+            except Exception:
+                # No MOVE: copy, mark deleted, and expunge only this mail.
+                client.copy([uid], target)
+                # Remember the copy is made: if the connection drops before
+                # the delete, the retry must not copy it a second time.
+                if op_dict.get("id") is not None:
+                    self.db.set_op_stage(op_dict["id"], 1)
+        # A plain EXPUNGE would also remove every other mail marked deleted
+        # in the folder (by another program, or waiting for an undo), so
+        # without UIDPLUS the original stays marked deleted instead.
+        client.delete_messages([uid])
+        if client.has_capability("UIDPLUS"):
+            client.expunge([uid])
 
     def _purge(self, client, server_folder: str | None, message_id: str) -> None:
         """Permanently delete the mail with *message_id* from *server_folder*."""
