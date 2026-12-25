@@ -49,7 +49,9 @@ function Restart-Backend {
     Start-ScheduledTask -TaskName "AMail Admin"
     return (Healthy)
 }
-. "$PSScriptRoot\notify.ps1"
+# Alerts are optional: a missing or broken notify.ps1 must never stop a deploy.
+if (Test-Path "$PSScriptRoot\notify.ps1") { try { . "$PSScriptRoot\notify.ps1" } catch { } }
+if (-not (Get-Command Send-DeployAlert -ErrorAction SilentlyContinue)) { function Send-DeployAlert([string]$text) { } }
 
 # 1. Anything new? (quiet when not, so the log only shows real events)
 & git fetch -q origin main *> $null
@@ -107,7 +109,7 @@ Set-Location $repo
 
 function Roll-Back($why) {
     Log "ROLLING BACK to $($old.Substring(0,7)): $why"
-    Send-WhatsApp "[AMail Admin] Update rolled back on ${env:COMPUTERNAME}: $why"
+    Send-DeployAlert "[AMail Admin] Update rolled back on ${env:COMPUTERNAME}: $why"
     & git reset -q --hard $old
     if ($reqChanged) { Run $py @("-m", "pip", "install", "--quiet", "--require-hashes", "-r", "$backend\requirements-test.txt") | Out-Null }
     Set-Content $skipFile $new
@@ -121,10 +123,10 @@ if (-not $ok) {
 # 6. Go live
 if (Restart-Backend) {
     Log "update OK, backend restarted on $($new.Substring(0,7))"
-    Send-WhatsApp "[AMail Admin] Updated $($old.Substring(0,7)) -> $($new.Substring(0,7)) on $env:COMPUTERNAME"
+    Send-DeployAlert "[AMail Admin] Updated $($old.Substring(0,7)) -> $($new.Substring(0,7)) on $env:COMPUTERNAME"
     Remove-Item $skipFile -ErrorAction SilentlyContinue
     exit 0
 }
 Roll-Back "the backend did not answer after restarting (see $data\server.log)"
-if (Restart-Backend) { Log "backend back up on $($old.Substring(0,7))" } else { Log "BACKEND IS DOWN: it did not start on the old version either"; Send-WhatsApp "[AMail Admin] BACKEND IS DOWN on $env:COMPUTERNAME" }
+if (Restart-Backend) { Log "backend back up on $($old.Substring(0,7))" } else { Log "BACKEND IS DOWN: it did not start on the old version either"; Send-DeployAlert "[AMail Admin] BACKEND IS DOWN on $env:COMPUTERNAME" }
 exit 1

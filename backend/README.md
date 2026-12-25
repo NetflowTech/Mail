@@ -261,9 +261,20 @@ If the tests fail, or the restarted backend doesn't answer, it rolls back to
 the previous commit, keeps running on it, and skips that commit until a
 newer one is pushed. A commit that changes nothing under `backend\` is pulled
 without a restart. Everything is in `C:\ProgramData\AMailAdmin\logs\update.log`,
-and with `WHATSAPP_PHONE` / `WHATSAPP_APIKEY` set as machine environment
-variables (see `deploy\windows\notify.ps1`) each update or rollback is
-messaged to you.
+and each update or rollback is texted to you on WhatsApp and iMessage through
+Photon (photon.codes) by `deploy\windows\notify.ps1`. It reads these machine
+environment variables; a channel without its two IDs is skipped, and with no
+key nothing is sent:
+
+| Variable | What it is |
+|---|---|
+| `PHOTON_API_KEY` | Photon API key with `project:read` and `project:write` |
+| `PHOTON_PROJECT_ID` | The Photon project |
+| `PHOTON_WHATSAPP_SPACE_ID`, `PHOTON_WHATSAPP_SENDER_ID` | Your WhatsApp chat on Photon's shared line |
+| `PHOTON_IMESSAGE_SPACE_ID`, `PHOTON_IMESSAGE_SENDER_ID` | Your iMessage chat on Photon's shared line |
+
+An alert never stops or slows an update noticeably; when one can't be sent,
+the reason is logged to `%ProgramData%\PhotonAlerts\notify.log`.
 
 It won't update over files edited by hand on the server (it logs that and
 waits), or if `main`'s history was rewritten. `-NoAutoUpdate` on the
