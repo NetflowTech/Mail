@@ -1,7 +1,7 @@
 {
-  "version": "2.1.0",
-  "win_url": "https://github.com/NetflowTech/Mail/releases/download/v2.1.0/AMail-Setup-2.1.0.exe",
-  "win_sha256": "cc4dc8f3000bdd9080452c82912d8fea7036c6c2aa04a92b108c2f5d565b09b2",
-  "win_sig_url": "https://github.com/NetflowTech/Mail/releases/download/v2.1.0/AMail-Setup-2.1.0.exe.minisig",
-  "notes": "Organization sign-in: company mailboxes are assigned to this PC by IT and open automatically\nHand over an account you already use to your organization from Settings\nSigned updates are now bound to their version number\nSafer Windows notifications and more risky attachment types blocked\nZoho, Microsoft 365 and Google accounts keep working as before"
+  "version": "2.2.0",
+  "win_url": "https://github.com/NetflowTech/Mail/releases/download/v2.2.0/AMail-Setup-2.2.0.exe",
+  "win_sha256": "05119481a6411eddbd61761360b57a531cf6bb0c373d1a2740e97d9ac0f708a1",
+  "win_sig_url": "https://github.com/NetflowTech/Mail/releases/download/v2.2.0/AMail-Setup-2.2.0.exe.minisig",
+  "notes": "New font picker with your Windows and Office fonts, and recent fonts kept handy\nDownload all attachments of an email at once\nMail no longer refused as spoofed by strict mail servers\nDelete, spam and move now work in your own folders\nQueued actions are kept through connection drops; mail is never sent twice\nEmails can no longer cover AMail's header, freeze the app or blank the message list\nMore risky attachments blocked, with a warning before opening macro files\nSafer notifications, links and forwarding"
 }
