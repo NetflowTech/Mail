@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+from pathlib import Path
 
 from .config import data_dir
 
@@ -77,8 +78,9 @@ def _get_checker():
                 try:
                     from spellchecker import SpellChecker
                     _checker = SpellChecker(distance=2)
-                except Exception:  # noqa: BLE001
-                    log.warning("spell: dictionary unavailable — spell check off")
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("spell: dictionary unavailable — spell check "
+                                "off (%s)", exc)
                     _checker = False        # remember the failure, don't retry
     return _checker or None
 
@@ -87,6 +89,21 @@ def available() -> bool:
     """False when the dictionary could not be loaded (spell check just stays
     off rather than breaking the editor)."""
     return _get_checker() is not None
+
+
+def dictionary_present() -> bool:
+    """Cheap check (no loading) that the English word list shipped with this
+    install, for the compose toolbar to say so instead of failing silently.
+    The list is a data file inside the spellchecker package, which a frozen
+    build only has if the build packed it."""
+    if _checker is False:                # already tried and failed
+        return False
+    try:
+        import spellchecker
+        root = Path(spellchecker.__file__).parent
+    except Exception:  # noqa: BLE001
+        return False
+    return (root / "resources" / "en.json.gz").is_file()
 
 
 def _is_checkable(word: str) -> bool:

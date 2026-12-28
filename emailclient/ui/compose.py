@@ -1708,6 +1708,14 @@ class ComposeDialog(QDialog):
         self.spell_btn.setChecked(self._spell.is_enabled())
         self.spell_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.spell_btn.setToolTip("Check spelling while you type")
+        from .. import spell
+        if not spell.dictionary_present():
+            # Without the word list nothing would ever be underlined: say so
+            # rather than show a switch that looks on but does nothing.
+            self.spell_btn.setEnabled(False)
+            self.spell_btn.setToolTip(
+                "Spell check is unavailable: this install is missing its "
+                "dictionary. Updating AMail fixes it.")
         self.spell_btn.toggled.connect(self._toggle_spell_check)
         lay.addWidget(self.spell_btn)
 

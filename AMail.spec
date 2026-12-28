@@ -27,11 +27,14 @@ a = Analysis(
     datas=[
         ('assets', 'assets'),
         (CERTIFI_PEM, 'certifi'),
-    ],
+    # The spell checker's word lists (spellchecker/resources/*.json.gz).
+    # PyInstaller packs a package's code but not its data files, and without
+    # these the dictionary fails to load and spell check silently stays off.
+    ] + collect_data_files('spellchecker'),
     hiddenimports=(
         collect_submodules('emailclient') +
         collect_submodules('PySide6') +
-        ['pyspellchecker', 'imapclient', 'msal', 'cryptography', 'certifi',
+        ['spellchecker', 'imapclient', 'msal', 'cryptography', 'certifi',
          'PySide6.QtSvg', 'PySide6.QtSvgWidgets'] +
         PLATFORM_IMPORTS
     ),
