@@ -226,6 +226,49 @@ def without_body_font(html: str) -> str:
     return _BODY_FONT.sub(r"\1", html or "")
 
 
+def drop_trailing_breaks(document, start: int, end: int) -> int:
+    """Remove the line separator a pasted paragraph ends with, in the blocks
+    covering [start, end]. Returns how many were removed.
+
+    Gmail, Outlook, Apple Notes, Google Docs and most web editors write a
+    blank line as "<div><br></div>", "<p><br></p>" or a bare "<br>" between
+    paragraphs. A browser ignores a <br> that ends a block, so that is one
+    empty line. Qt keeps it as a LINE SEPARATOR inside the paragraph, which
+    makes the paragraph two lines tall, and the sent mail says
+    "<p><br />&nbsp;</p>", two lines for the recipient as well: every blank
+    line of pasted text came out doubled. Dropping the last separator gives
+    the paragraph the height a browser gives it. Separators in the middle
+    of a paragraph are real line breaks and stay."""
+    from PySide6.QtGui import QTextCursor as _Cursor
+
+    first = document.findBlock(start)
+    last = document.findBlock(max(start, end - 1) if end > start else start)
+    positions = []
+    block = first
+    while block.isValid():
+        text = block.text()
+        if text.endswith("\u2028"):
+            positions.append(block.position() + len(text) - 1)
+        if block == last:
+            break
+        block = block.next()
+    if not positions:
+        return 0
+    cursor = _Cursor(document)
+    cursor.beginEditBlock()
+    for pos in reversed(positions):       # back to front keeps positions valid
+        cursor.setPosition(pos)
+        cursor.deleteChar()
+    cursor.endEditBlock()
+    return len(positions)
+
+
+def _is_qt_html(html: str) -> bool:
+    """Copied from a Qt editor (AMail itself): Qt reads its own HTML back
+    exactly, a deliberate Shift+Enter at the end of a line included."""
+    return 'name="qrichtext"' in (html or "")[:1000]
+
+
 def split_soft_breaks(document, start: int, end: int) -> int:
     """Turn the line separators (Shift+Enter, or the <br> pasted text comes
     with) inside the paragraphs covering [start, end] into real paragraphs.
@@ -794,6 +837,8 @@ class _RichBody(QTextEdit):
         cursor.insertHtml(html)
         end = cursor.position()
         doc = self.document()
+        if not _is_qt_html(html):
+            end -= drop_trailing_breaks(doc, start, end)
         # Word's paragraphs carry 12px margins into the cells; strip them so
         # the rows are as tight as they were in the source.
         normalise_block_spacing(doc, start, end)
@@ -876,8 +921,13 @@ class _RichBody(QTextEdit):
                 return
         if html:
             # Ordinary rich text: same as Qt's own path, minus the white page
-            # background a web copy drags along on every paragraph.
-            self.textCursor().insertHtml(html)
+            # background a web copy drags along on every paragraph, and with
+            # blank lines one line tall (drop_trailing_breaks).
+            cursor = self.textCursor()
+            start = cursor.selectionStart()
+            cursor.insertHtml(html)
+            if not _is_qt_html(html):
+                drop_trailing_breaks(self.document(), start, cursor.position())
             return
         super().insertFromMimeData(source)
 

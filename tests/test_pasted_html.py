@@ -1,6 +1,8 @@
 """pasted_html: what clipboard HTML gets before the compose editor parses it."""
 from __future__ import annotations
 
+import pytest
+
 from emailclient import pasted_html as ph
 
 # Trimmed from what Excel for Mac puts on the clipboard (Windows is the same
@@ -207,3 +209,60 @@ def test_pasted_word_paragraphs_keep_their_gap(qtbot):
         b = b.next()
     assert gaps == [11.0, 11.0]
     assert "margin-bottom:11px" in email_ready_html(ed.toHtml())
+
+
+class TestPastedBlankLines:
+    """Gmail / Outlook / Notes / Google Docs write a blank line as
+    "<div><br></div>", "<p><br></p>" or a bare "<br>" between paragraphs.
+    Qt kept the <br> as a line separator, so each blank line was two lines
+    tall in the editor and in the sent mail."""
+
+    SOURCES = {
+        "divs": "<div>Hi</div><div><br></div><div>Thanks</div>",
+        "paragraphs": '<p style="margin:0px">Hi</p><p style="margin:0px"><br></p>'
+                      '<p style="margin:0px">Thanks</p>',
+        "google docs": '<b id="docs-internal-guid-1"><p style="margin-top:0pt;'
+                       'margin-bottom:0pt">Hi</p><br><p style="margin-top:0pt;'
+                       'margin-bottom:0pt">Thanks</p></b>',
+    }
+
+    @staticmethod
+    def _paste(qtbot, html):
+        from PySide6.QtCore import QMimeData
+        from emailclient.ui.compose import _RichBody
+        ed = _RichBody()
+        qtbot.addWidget(ed)
+        md = QMimeData()
+        md.setHtml(html)
+        ed.insertFromMimeData(md)
+        return ed
+
+    @pytest.mark.parametrize("name", list(SOURCES))
+    def test_blank_line_is_one_empty_paragraph(self, qtbot, name):
+        from emailclient.outgoing_html import email_ready_html
+        ed = self._paste(qtbot, self.SOURCES[name])
+        assert ed.toPlainText() == "Hi\n\nThanks"
+        block = ed.document().begin()
+        while block.isValid():
+            assert block.layout().lineCount() <= 1, repr(block.text())
+            block = block.next()
+        assert "<br />&nbsp;" not in email_ready_html(ed.toHtml())
+
+    def test_line_break_inside_a_paragraph_stays(self, qtbot):
+        ed = self._paste(qtbot, "<p>Best,<br>Ahmed</p>")
+        assert ed.document().blockCount() == 1
+        assert ed.document().begin().text() == "Best,\u2028Ahmed"
+
+    def test_copy_from_amail_itself_is_untouched(self, qtbot):
+        from emailclient.ui.compose import _RichBody
+        src = _RichBody()
+        qtbot.addWidget(src)
+        cursor = src.textCursor()
+        cursor.insertText("Hi")
+        cursor.insertText("\u2028")            # Shift+Enter at the end
+        cursor.insertBlock()
+        cursor.insertBlock()
+        cursor.insertText("Thanks")
+        src.selectAll()
+        dst = self._paste(qtbot, src.createMimeDataFromSelection().html())
+        assert dst.toPlainText() == src.toPlainText()
